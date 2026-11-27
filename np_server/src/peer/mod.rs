@@ -387,7 +387,9 @@ impl SessionDelegate for Peer {
     }
 
     fn max_additional_read(&self, buffer_len: usize) -> Option<usize> {
-        if self.is_sniffing() {
+        // Bound the first read before its leading byte can arm sniffing.
+        // Pending npipe frames and established forwarding remain unrestricted.
+        if self.traffic_forward_writer.is_none() && (buffer_len == 0 || self.is_sniffing()) {
             Some(ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES.saturating_sub(buffer_len))
         } else {
             None
@@ -586,6 +588,45 @@ pub(crate) fn package_and_send_message(
 mod npipe_frame_tests {
     use super::*;
     use bytes::BytesMut;
+
+    #[test]
+    fn initial_read_is_limited_before_sniffing_starts() {
+        let mut peer = Peer::new("tcp");
+        assert!(peer.read_deadline().is_none());
+        assert_eq!(
+            peer.max_additional_read(0),
+            Some(ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES)
+        );
+
+        peer.arm_sniff_deadline();
+        assert_eq!(
+            peer.max_additional_read(1),
+            Some(ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES - 1)
+        );
+        assert_eq!(
+            peer.max_additional_read(ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn npipe_frame_larger_than_sniff_limit_can_finish() {
+        let mut peer = Peer::new("tcp");
+        let payload = vec![0x42; ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES * 2];
+        let mut raw = vec![33u8];
+        raw.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        raw.extend_from_slice(&payload);
+        let mut buf = BytesMut::from(&raw[..ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES]);
+
+        assert!(peer.on_try_extract_frame(&mut buf).await.unwrap().is_none());
+        assert!(peer.read_deadline().is_none());
+        assert_eq!(peer.max_additional_read(buf.len()), None);
+
+        buf.extend_from_slice(&raw[ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES..]);
+        let frame = peer.on_try_extract_frame(&mut buf).await.unwrap().unwrap();
+        assert_eq!(&frame[..], &payload[..]);
+        assert!(buf.is_empty());
+    }
 
     #[tokio::test]
     async fn npipe_incomplete_header_is_not_consumed() {

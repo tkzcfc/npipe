@@ -239,7 +239,9 @@ pub fn select_forward_rule(rules: &[ForwardRule], buf: &[u8]) -> SelectResult {
 /// 超时、缓冲上限或嗅探阶段读到 EOF 时：先再尝试一次完整选择；
 /// 若仍未决或全不匹配，则交给第一条 `any`（不把半截前缀当成命中）。
 /// 没有 `any` 则返回 None，由调用方关闭连接。
+/// 规则只查看上限内的字节；调用方仍保留整个缓冲用于转发。
 pub fn resolve_unsatisfied_sniff(rules: &[ForwardRule], buf: &[u8]) -> SelectResult {
+    let buf = &buf[..buf.len().min(ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES)];
     match select_forward_rule(rules, buf) {
         SelectResult::Selected(idx) => SelectResult::Selected(idx),
         SelectResult::NeedMore | SelectResult::None => {
@@ -453,6 +455,35 @@ mod tests {
         assert_eq!(
             resolve_unsatisfied_sniff(&rules, &p[..8]),
             SelectResult::None
+        );
+    }
+
+    #[test]
+    fn resolve_buffered_data_cannot_match_past_sniff_limit() {
+        // Completing a native frame can leave more than the sniff limit in
+        // the buffer, even though the first read was correctly bounded.
+        let data = vec![b'A'; ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES + 512];
+        let rules = vec![prefix_rule(&data, 1), rule(Matcher::Any, 9)];
+        assert_eq!(
+            resolve_unsatisfied_sniff(&rules, &data),
+            SelectResult::Selected(1)
+        );
+        assert_eq!(
+            resolve_unsatisfied_sniff(&rules[..1], &data),
+            SelectResult::None
+        );
+    }
+
+    #[test]
+    fn resolve_buffered_prefix_can_match_at_exact_sniff_limit() {
+        let data = vec![b'A'; ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES + 512];
+        let rules = vec![
+            prefix_rule(&data[..ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES], 1),
+            rule(Matcher::Any, 9),
+        ];
+        assert_eq!(
+            resolve_unsatisfied_sniff(&rules, &data),
+            SelectResult::Selected(0)
         );
     }
 

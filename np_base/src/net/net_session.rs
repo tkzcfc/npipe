@@ -3,8 +3,10 @@ use crate::net::WriterMessage;
 use anyhow::anyhow;
 use bytes::BytesMut;
 use log::{error, info};
+use std::future::{poll_fn, Future};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::Poll;
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufWriter, ReadHalf, WriteHalf,
 };
@@ -175,7 +177,18 @@ async fn sleep_until_std(deadline: std::time::Instant) {
     if deadline <= now {
         return;
     }
-    sleep(deadline.saturating_duration_since(now)).await;
+    let delay = sleep(deadline.saturating_duration_since(now));
+    tokio::pin!(delay);
+    poll_fn(|cx| {
+        // A stalled worker can resume before Tokio's timer driver runs.
+        // Recheck the absolute deadline on every poll before allowing a read.
+        if deadline <= std::time::Instant::now() {
+            Poll::Ready(())
+        } else {
+            delay.as_mut().poll(cx)
+        }
+    })
+    .await;
 }
 
 /// 执行一次读取。若 delegate 提供截止时间，到期会唤醒而不是一直阻塞在 `read` 上。
@@ -202,8 +215,8 @@ where
             tokio::pin!(fut);
             select! {
                 biased;
-                result = &mut fut => result,
                 _ = sleep_until_std(deadline) => return Ok(ReadOnce::Timeout),
+                result = &mut fut => result,
             }
         } else {
             reader.read(&mut tmp).await
@@ -221,8 +234,8 @@ where
         tokio::pin!(fut);
         select! {
             biased;
-            result = &mut fut => result,
             _ = sleep_until_std(deadline) => return Ok(ReadOnce::Timeout),
+            result = &mut fut => result,
         }
     } else {
         reader.read_buf(buffer).await
@@ -405,6 +418,69 @@ mod tests {
 
     fn addr() -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], 1))
+    }
+
+    #[tokio::test]
+    async fn read_once_expired_deadline_precedes_ready_data() {
+        for cap in [None, Some(1024)] {
+            let (mut client, server) = duplex(64);
+            let (mut reader, _writer) = tokio::io::split(server);
+            client.write_all(b"LLO").await.unwrap();
+            let mut buffer = BytesMut::from(&b"HE"[..]);
+            let mut delegate: Box<dyn SessionDelegate> = Box::new(TestDelegate {
+                frames: Arc::new(Mutex::new(Vec::new())),
+                events: Arc::new(Mutex::new(Vec::new())),
+                deadline: Some(Instant::now()),
+                cap,
+                consume_on_interrupt: false,
+                wait_extract: true,
+                consume_all_on_extract: true,
+            });
+
+            let outcome = read_once(&mut reader, &mut delegate, &mut buffer)
+                .await
+                .unwrap();
+            assert!(matches!(outcome, ReadOnce::Timeout), "cap={cap:?}");
+            assert_eq!(&buffer[..], b"HE");
+            let mut unread = [0; 3];
+            reader.read_exact(&mut unread).await.unwrap();
+            assert_eq!(&unread, b"LLO");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_once_deadline_precedes_data_after_reader_was_pending() {
+        for cap in [None, Some(1024)] {
+            let (mut client, server) = duplex(64);
+            let (mut reader, _writer) = tokio::io::split(server);
+            let deadline = Instant::now() + Duration::from_millis(100);
+            let mut buffer = BytesMut::from(&b"HE"[..]);
+            let mut delegate: Box<dyn SessionDelegate> = Box::new(TestDelegate {
+                frames: Arc::new(Mutex::new(Vec::new())),
+                events: Arc::new(Mutex::new(Vec::new())),
+                deadline: Some(deadline),
+                cap,
+                consume_on_interrupt: false,
+                wait_extract: true,
+                consume_all_on_extract: true,
+            });
+
+            let mut pending = Box::pin(read_once(&mut reader, &mut delegate, &mut buffer));
+            assert!(futures::poll!(&mut pending).is_pending());
+            // Simulate a stalled worker: do not yield to Tokio's timer driver before
+            // making the reader ready after the absolute deadline has passed.
+            std::thread::sleep(
+                deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+            );
+            client.write_all(b"LLO").await.unwrap();
+
+            let outcome = pending.await.unwrap();
+            assert!(matches!(outcome, ReadOnce::Timeout), "cap={cap:?}");
+            assert_eq!(&buffer[..], b"HE");
+            let mut unread = [0; 3];
+            reader.read_exact(&mut unread).await.unwrap();
+            assert_eq!(&unread, b"LLO");
+        }
     }
 
     #[tokio::test]
