@@ -24,9 +24,9 @@ pip install -r requirements.txt
 
 ## 快速开始
 
-### 0. 传输协商冒烟测试
+### 0. 传输与转发冒烟测试
 
-这个测试会自动启动一个临时 `np_server`，使用临时 SQLite 数据库，通过 Admin API 创建测试用户，然后启动 `np_client` 验证登录和传输协商日志。它不会使用或修改项目根目录的 `data.db`。
+这个测试会自动启动一个临时 `np_server`，使用临时 SQLite 数据库，通过 Admin API 创建两个用户和两条 TCP 隧道，再启动两个独立的 `np_client`。除登录和传输协商外，还会校验多隧道并发回显及空闲等待后的再次传输，每次用例共校验 5 MiB 负载。它不会使用或修改项目根目录的 `data.db`。
 
 ```bash
 # 在 npipe 项目根目录
@@ -40,6 +40,16 @@ python tests/transport_smoke.py
 python tests/transport_smoke.py --build
 ```
 
+可选择传输协议、证书验证及连接池模式：
+
+```bash
+python tests/transport_smoke.py --transport kcp
+python tests/transport_smoke.py --transport ws --tls
+python tests/transport_smoke.py --transport quic
+python tests/transport_smoke.py --max-connections 0 --min-connections 0
+```
+
+`--tls` 会创建临时根 CA 和独立签发的服务器证书，并开启客户端对服务端证书的验证；QUIC 自动启用 TLS，需要系统中有 `openssl`。`--min-connections` 默认为 `2`；再次传输前默认空闲等待 `13` 秒，覆盖客户端和服务端的回收周期。使用 `--keep-temp` 可以保留数据库、配置及日志。连接失败、慢写、半帧写入取消、会话隔离、路径关闭同步和协议兼容回归由 `cargo test --workspace --locked` 覆盖。
 
 ### 0.2 管理后台列表查询接口测试
 
@@ -195,7 +205,7 @@ python proxy_tester.py -v
 | `test_config.json`| 测试配置（端口、账号、超时等）           |
 | `echo_server.py`  | 本地 TCP/UDP 回显服务器           |
 | `admin_api.py`    | npipe Admin REST API 客户端   |
-| `transport_smoke.py` | 启动临时服务端/客户端，验证登录和传输协商 |
+| `transport_smoke.py` | 双客户端、多隧道回显，验证传输协商、TLS 与连接池模式 |
 | `proxy_stress.py` | 代理多连接压力测试（自动启动全套环境）    |
 | `tester_tcp.py`   | TCP 隧道测试逻辑                 |
 | `tester_udp.py`   | UDP 隧道测试逻辑                 |

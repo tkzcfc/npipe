@@ -185,32 +185,7 @@ pub fn install_service(common_args: CommonArgs) -> anyhow::Result<()> {
     let service_binary_path = std::env::current_exe().unwrap().with_file_name(SERVICE_EXE);
 
     // Set service binary default arguments
-    let mut service_binary_arguments = vec![
-        OsString::from("run-service"),
-        OsString::from(if common_args.backtrace {
-            "--backtrace=true"
-        } else {
-            "--backtrace=false"
-        }),
-        OsString::from(format!("--server={}", common_args.server)),
-        OsString::from(format!("--username={}", common_args.username)),
-        OsString::from(format!("--password={}", common_args.password)),
-        OsString::from(format!("--log-level={}", common_args.log_level)),
-        OsString::from(format!("--base-log-level={}", common_args.base_log_level)),
-        OsString::from(format!("--log-dir={}", common_args.log_dir)),
-        OsString::from(format!("--ca-cert={}", common_args.ca_cert)),
-        OsString::from(format!("--tls-server-name={}", common_args.tls_server_name)),
-    ];
-
-    if common_args.enable_tls {
-        service_binary_arguments.push(OsString::from("--enable-tls"));
-    }
-    if common_args.insecure {
-        service_binary_arguments.push(OsString::from("--insecure"));
-    }
-    if common_args.quiet {
-        service_binary_arguments.push(OsString::from("--quiet"));
-    }
+    let service_binary_arguments = common_args.service_arguments();
 
     // Run the current service as `System` type
     let service_info = ServiceInfo {

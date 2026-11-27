@@ -23,6 +23,12 @@ pub struct LoginAck {
     /// 服务端是否支持接收 Client_Server.InletStatusNtf（旧服务端为 false，客户端不得发送）
     #[prost(bool, tag = "6")]
     pub support_inlet_status: bool,
+    /// 服务端确认保留的最小转发连接数（旧服务端为 0）
+    #[prost(uint32, tag = "7")]
+    pub transport_min_connections: u32,
+    /// 支持通过控制连接同步转发路径关闭
+    #[prost(bool, tag = "8")]
+    pub support_transport_close: bool,
 }
 /// 管理员登录回复
 #[cfg_attr(feature = "serde-serialize", derive(serde::Serialize, serde::Deserialize))]

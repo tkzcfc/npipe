@@ -584,15 +584,15 @@ impl Socks5Context {
 
     async fn udp_bind(&mut self) -> anyhow::Result<Vec<u8>> {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
-        if let Some(ref target_addr) = self.target_addr {
-            match target_addr {
-                TargetAddr::Ip(addr) => {
-                    socket.connect(addr).await?;
-                }
-                TargetAddr::Domain(host, port) => {
-                    socket.connect(format!("{host}:{port}")).await?;
-                }
-            }
+        let expected_ip = self
+            .peer_addr
+            .ok_or_else(|| anyhow!("missing SOCKS5 TCP peer"))?
+            .ip();
+        let port = self.target_addr.as_ref().map_or(0, TargetAddr::port);
+        let mut udp_peer = (port != 0).then(|| SocketAddr::new(expected_ip, port));
+        // RFC 1928 允许客户端不知道自己的 UDP 端口，此时从首个合法数据包学习。
+        if let Some(addr) = udp_peer {
+            socket.connect(addr).await?;
         }
 
         let mut response_buf = vec![SOCKS5_VERSION, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00];
@@ -619,7 +619,21 @@ impl Socks5Context {
                     }
                     result = socket.recv_from(&mut read_buf) => {
                         match result {
-                            Ok((amt, _addr)) => {
+                            Ok((amt, addr)) => {
+                                if addr.ip() != expected_ip || udp_peer.is_some_and(|peer| peer != addr) {
+                                    continue;
+                                }
+                                // 校验后才固定端口，畸形数据包不能抢占关联。
+                                if parse_udp_packet(&read_buf[..amt]).is_err() {
+                                    continue;
+                                }
+                                if udp_peer.is_none() {
+                                    if let Err(err) = socket.connect(addr).await {
+                                        warn!("Socks5 UDP connect error: {err}");
+                                        break;
+                                    }
+                                    udp_peer = Some(addr);
+                                }
                                 if let Err(err) = recv_udp_data(
                                     session_id,
                                     amt,
@@ -662,30 +676,130 @@ async fn recv_udp_data(
     // +----+------+------+----------+----------+----------+
     // | 2  |  1   |  1   | Variable |    2     | Variable |
     // +----+------+------+----------+----------+----------+
-    if amt < 11 {
-        return Err(anyhow!("received data of illegal length"));
-    }
+    let (addr, start) = parse_udp_packet(&buf[..amt])?;
+    let data = common_data
+        .encode_data_and_limiting(Bytes::copy_from_slice(&buf[start..amt]))
+        .await?;
 
-    let address_type = buf[3];
-    match target_addr::read_address(&buf[4..amt], address_type) {
-        Ok(Some((addr, addr_data_len))) => {
-            let start = 4 + addr_data_len;
-            let data = common_data
-                .encode_data_and_limiting(Bytes::copy_from_slice(&buf[start..amt]))
-                .await?;
-
-            output
-                .send(ProxyMessage::I2oSendToData(
-                    session_id,
-                    data,
-                    addr.to_string(),
-                ))
-                .await?;
-        }
-        _ => {
-            return Err(anyhow!("address resolution failed"));
-        }
-    }
-
+    output
+        .send(ProxyMessage::I2oSendToData(
+            session_id,
+            data,
+            addr.to_string(),
+        ))
+        .await?;
     Ok(())
+}
+
+fn parse_udp_packet(buf: &[u8]) -> anyhow::Result<(TargetAddr, usize)> {
+    if buf.len() < 4 || buf[0] != 0 || buf[1] != 0 || buf[2] != 0 {
+        return Err(anyhow!("invalid or fragmented SOCKS5 UDP packet"));
+    }
+    let (addr, len) = target_addr::read_address(&buf[4..], buf[3])?
+        .ok_or_else(|| anyhow!("incomplete SOCKS5 UDP address"))?;
+    Ok((addr, 4 + len))
+}
+
+#[cfg(test)]
+mod udp_tests {
+    use super::*;
+    use crate::proxy::inlet::InletDataEx;
+    use tokio::sync::mpsc;
+    use tokio::time::timeout;
+
+    async fn association(port: u16) -> (Socks5Context, mpsc::Receiver<ProxyMessage>, SocketAddr) {
+        let (tx, rx) = mpsc::channel(16);
+        let common = SessionCommonInfo::from_method_name(true, false, String::new());
+        let ctx = Arc::new(ProxyContextData::new(
+            InletProxyType::SOCKS5,
+            String::new(),
+            tx,
+            common,
+            Arc::new(InletDataEx::new(String::new(), String::new())),
+        ));
+        ctx.set_session_id(17);
+        let (writer, _rx) = mpsc::unbounded_channel();
+        let mut socks = Socks5Context::new();
+        socks
+            .on_start(ctx, "127.0.0.1:12345".parse().unwrap(), writer)
+            .await
+            .unwrap();
+        socks.target_addr = Some(TargetAddr::Ip(SocketAddr::from(([127, 0, 0, 1], port))));
+        let response = socks.udp_bind().await.unwrap();
+        let port = u16::from_be_bytes([response[8], response[9]]);
+        (socks, rx, SocketAddr::from(([127, 0, 0, 1], port)))
+    }
+
+    fn packet(data: &[u8]) -> Vec<u8> {
+        let mut packet = vec![0, 0, 0, 1, 8, 8, 8, 8, 0, 53];
+        packet.extend_from_slice(data);
+        packet
+    }
+
+    #[tokio::test]
+    async fn unknown_udp_port_is_learned_and_replies_reach_the_client() {
+        let (socks, mut output, relay) = association(0).await;
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(&packet(b"query"), relay).await.unwrap();
+        let received = timeout(Duration::from_secs(2), output.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(received, ProxyMessage::I2oSendToData(17, ref data, ref target)
+            if data.as_ref() == b"query" && target == "8.8.8.8:53")
+        );
+        socks
+            .on_recv_o2i_recv_data_from(17, Bytes::from_static(b"answer"), "8.8.8.8:53".into())
+            .await
+            .unwrap();
+        let mut buf = [0; 128];
+        let (n, _) = timeout(Duration::from_secs(2), client.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], packet(b"answer"));
+        socks.udp_task_cancel_token.as_ref().unwrap().cancel();
+    }
+
+    #[tokio::test]
+    async fn malformed_datagram_cannot_claim_an_unknown_port_and_other_ports_are_rejected() {
+        let (socks, mut output, relay) = association(0).await;
+        let rogue = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        rogue.send_to(&[0, 0, 1, 1], relay).await.unwrap();
+        client.send_to(&packet(b"valid"), relay).await.unwrap();
+        assert!(
+            matches!(timeout(Duration::from_secs(2), output.recv()).await.unwrap().unwrap(),
+            ProxyMessage::I2oSendToData(17, ref data, _) if data.as_ref() == b"valid")
+        );
+        rogue.send_to(&packet(b"other-port"), relay).await.unwrap();
+        assert!(timeout(Duration::from_millis(50), output.recv())
+            .await
+            .is_err());
+        socks.udp_task_cancel_token.as_ref().unwrap().cancel();
+    }
+
+    #[tokio::test]
+    async fn known_udp_port_still_works() {
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let (socks, mut output, relay) = association(client.local_addr().unwrap().port()).await;
+        client.send_to(&packet(b"known"), relay).await.unwrap();
+        assert!(
+            matches!(timeout(Duration::from_secs(2), output.recv()).await.unwrap().unwrap(),
+            ProxyMessage::I2oSendToData(17, ref data, _) if data.as_ref() == b"known")
+        );
+        socks.udp_task_cancel_token.as_ref().unwrap().cancel();
+    }
+
+    #[test]
+    fn udp_headers_allow_empty_payloads_but_reject_reserved_bits_and_fragments() {
+        assert!(parse_udp_packet(&packet(b"")).is_ok());
+        let mut invalid = packet(b"x");
+        invalid[2] = 1;
+        assert!(parse_udp_packet(&invalid).is_err());
+        invalid[2] = 0;
+        invalid[0] = 1;
+        assert!(parse_udp_packet(&invalid).is_err());
+    }
 }

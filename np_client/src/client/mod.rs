@@ -6,7 +6,9 @@ mod session;
 mod tls;
 mod transport;
 
+#[cfg(any(feature = "tcp", feature = "kcp", feature = "quic"))]
 use crate::CommonArgs;
+#[cfg(any(feature = "tcp", feature = "kcp", feature = "quic"))]
 use anyhow::anyhow;
 pub use connect::run;
 
@@ -25,6 +27,7 @@ impl std::fmt::Display for LoginRejected {
 }
 
 impl std::error::Error for LoginRejected {}
+#[cfg(any(feature = "tcp", feature = "kcp", feature = "quic"))]
 use http::Uri;
 use std::time::{SystemTime, UNIX_EPOCH};
 

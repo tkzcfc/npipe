@@ -132,7 +132,8 @@ cargo build --release --no-default-features --features tcp
 #### ⚠️ 注意事项
 
 - **QUIC 协议必须启用 TLS**：QUIC 协议在设计上强制要求加密，若 `listen_addr` 中包含 `quic://` 地址，必须同时将 `enable_tls` 设为 `true` 并提供有效的 `tls_cert` 和 `tls_key`，否则服务端将无法正常启动 QUIC 监听。
-- **传输多连接**：服务端 `transport_max_connections_per_player` 默认为 `16`，客户端 `--transport-max-connections` 默认为 `16`。任意一侧为 `0` 时都会保持单连接模式；两侧都大于 `0` 时，最终数量取较小值。客户端 `--transport-min-connections`（默认 `4`）控制登录后预热的最小连接数，空闲回收不会低于此值。QUIC 使用同一条 QUIC 连接上的多 stream，TCP / KCP / WebSocket 使用多条转发连接。
+- **传输多连接**：服务端 `transport_max_connections_per_player` 默认为 `16`，客户端 `--transport-max-connections` 默认为 `16`。任意一侧为 `0` 时都会保持单连接模式；两侧都大于 `0` 时，最终数量取较小值。客户端 `--transport-min-connections`（默认 `4`）请求登录后预热并保持的最小连接数，不超过协商后的最大值。新版客户端与服务端共同保持此下限，并在连接失败后补充；连接旧版服务端时，下限按 `0` 处理，避免与旧版空闲回收逻辑反复建连。QUIC 使用同一条 QUIC 连接上的多 stream，TCP / KCP / WebSocket 使用多条转发连接。
+- **路径关闭同步**：新版两端协商后，通过控制连接同步转发路径的关闭，避免 KCP 空闲回收后仍选中对端已关闭的路径。此修复需要同时升级客户端与服务端；不会向未协商支持的旧版本发送新通知。
 - **多协议混用**：TCP / KCP / WebSocket 可以在不启用 TLS 的情况下运行，但建议生产环境统一开启 TLS 以保障传输安全。
 - **Web 管理 HTTPS**：`web_enable_tls` 只控制 Web 管理后台是否直接启用 HTTPS，和隧道服务的 `enable_tls` 相互独立；启用时必须配置 `web_tls_cert` 和 `web_tls_key`。
 - **临时自签名证书**：如果 `web_enable_tls` 为 `true` 且未配置 `web_tls_cert` / `web_tls_key`，可将 `web_tls_auto_self_signed` 设为 `true` 自动生成临时自签名证书；浏览器会提示证书不受信任，仅建议临时测试使用。

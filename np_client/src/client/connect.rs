@@ -18,18 +18,16 @@ use s2n_quic::{client::Connect, Client as QUICClient};
 #[cfg(feature = "tcp")]
 use socket2::{SockRef, TcpKeepalive};
 use std::collections::HashMap;
-#[cfg(feature = "quic")]
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 #[cfg(feature = "ws")]
 use std::str::FromStr;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
+#[cfg(any(feature = "tcp", feature = "kcp", feature = "quic"))]
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 #[cfg(feature = "tcp")]
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
-#[cfg(any(feature = "tcp", feature = "kcp"))]
 use tokio::time::timeout;
 #[cfg(feature = "kcp")]
 use tokio_kcp::{KcpConfig, KcpNoDelayConfig, KcpStream};
@@ -242,6 +240,8 @@ async fn run_with_tls(common_args: &CommonArgs, request: Uri) -> anyhow::Result<
 // ─── 非 TLS 路径 ──────────────────────────────────────────────────────────────
 
 async fn run_without_tls(common_args: &CommonArgs, request: Uri) -> anyhow::Result<()> {
+    #[cfg(not(any(feature = "tcp", feature = "kcp", feature = "ws")))]
+    let _ = common_args;
     match request.scheme_str() {
         #[cfg(feature = "tcp")]
         Some("tcp") => {
@@ -311,20 +311,22 @@ async fn run_quic_client(
 
     info!("connecting via QUIC to {}:{}", host, port);
 
-    let socket_addr = if let Ok(ip) = host.parse::<IpAddr>() {
-        SocketAddr::new(ip, port)
-    } else {
-        format!("{}:{}", host, port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| anyhow!("cannot resolve hostname: {}", host))?
-    };
+    let socket_addr = timeout(
+        super::transport::CONNECT_TIMEOUT,
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| anyhow!("QUIC DNS lookup timed out"))??
+    .next()
+    .ok_or_else(|| anyhow!("cannot resolve hostname: {}", host))?;
 
     let server_name = super::tls_server_name(common_args, request)?;
     let name_str = server_name.to_str();
     let connect = Connect::new(socket_addr).with_server_name(&*name_str);
 
-    let mut connection = client.connect(connect).await?;
+    let mut connection = timeout(super::transport::CONNECT_TIMEOUT, client.connect(connect))
+        .await
+        .map_err(|_| anyhow!("QUIC connection timed out"))??;
     // 开启保活，避免连接因长时间无业务数据被判定为空闲超时
     connection.keep_alive(true)?;
 
@@ -365,7 +367,9 @@ async fn run_client<S>(
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    let stream = connector().await?;
+    let stream = timeout(super::transport::CONNECT_TIMEOUT, connector())
+        .await
+        .map_err(|_| anyhow!("control connection timed out"))??;
     let (reader, writer) = tokio::io::split(stream);
     let writer = Arc::new(Mutex::new(writer));
 
@@ -377,8 +381,6 @@ where
         writer,
         connector,
         event_tx.clone(),
-        last_active_secs.clone(),
-        last_read_secs.clone(),
         common_args.transport_min_connections,
     );
 
@@ -391,6 +393,7 @@ where
         player_id: 0,
         outlets: Arc::new(DashMap::new()),
         inlets: Arc::new(DashMap::new()),
+        inlet_configs: HashMap::new(),
         tunnels: HashMap::new(),
         support_inlet_status: false,
     };

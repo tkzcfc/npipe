@@ -304,22 +304,103 @@ fn http_authorization(
     let username = &ctx_data.data_ex.username;
     let password = &ctx_data.data_ex.password;
 
-    if username.is_empty() || password.is_empty() {
+    if username.is_empty() && password.is_empty() {
         return Ok(true);
     }
 
-    if let Some(header) = request.headers.iter().find(|h| h.name == PROXY_AUTH_HEADER) {
-        if let Some(credential) = header.value.strip_prefix(b"Basic ") {
-            if let Ok(decoded) = BASE64_STANDARD.decode(credential) {
-                let decoded_str = std::str::from_utf8(&decoded).unwrap_or("");
-                let parts: Vec<&str> = decoded_str.split(':').collect();
-                if parts.len() == 2 && parts[0] == username && parts[1] == password {
-                    return Ok(true);
-                }
-            }
-        }
+    if let Some(header) = request
+        .headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(PROXY_AUTH_HEADER))
+    {
+        return Ok(basic_credentials_match(username, password, header.value));
     }
     Ok(false)
+}
+
+fn basic_credentials_match(username: &str, password: &str, value: &[u8]) -> bool {
+    let Ok(value) = std::str::from_utf8(value) else {
+        return false;
+    };
+    let Some((scheme, credential)) = value.trim().split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("Basic") {
+        return false;
+    }
+    let Ok(decoded) = BASE64_STANDARD.decode(credential.trim()) else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&decoded) else {
+        return false;
+    };
+    decoded
+        .split_once(':')
+        .is_some_and(|(user, pass)| user == username && pass == password)
+}
+
+#[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use crate::proxy::{
+        common::SessionCommonInfo,
+        inlet::{InletDataEx, InletProxyType},
+    };
+
+    #[test]
+    fn basic_auth_accepts_lowercase_header_and_colon_in_password() {
+        let (tx, _) = tokio::sync::mpsc::channel(1);
+        let context = Arc::new(ProxyContextData::new(
+            InletProxyType::HTTP,
+            String::new(),
+            tx,
+            SessionCommonInfo::from_method_name(true, false, String::new()),
+            Arc::new(InletDataEx::new("user".into(), "a:b".into())),
+        ));
+        let encoded = BASE64_STANDARD.encode("user:a:b");
+        let data = format!(
+            "GET http://example.com/ HTTP/1.1\r\nproxy-authorization: basic {encoded}\r\n\r\n"
+        );
+        let mut headers = [httparse::EMPTY_HEADER; 4];
+        let mut request = httparse::Request::new(&mut headers);
+        request.parse(data.as_bytes()).unwrap();
+        assert!(http_authorization(&context, &request).unwrap());
+        assert!(!basic_credentials_match(
+            "user",
+            "wrong",
+            format!("Basic {encoded}").as_bytes()
+        ));
+        assert!(!basic_credentials_match("user", "a:b", b"Basic invalid!"));
+    }
+
+    #[test]
+    fn partially_configured_credentials_do_not_disable_authentication() {
+        for (username, password) in [("user", ""), ("", "password"), ("", "")] {
+            let (tx, _) = tokio::sync::mpsc::channel(1);
+            let context = Arc::new(ProxyContextData::new(
+                InletProxyType::HTTP,
+                String::new(),
+                tx,
+                SessionCommonInfo::from_method_name(true, false, String::new()),
+                Arc::new(InletDataEx::new(username.into(), password.into())),
+            ));
+            let mut headers = [];
+            let request = httparse::Request::new(&mut headers);
+            assert_eq!(
+                http_authorization(&context, &request).unwrap(),
+                username.is_empty() && password.is_empty()
+            );
+            let credential = format!(
+                "Basic {}",
+                BASE64_STANDARD.encode(format!("{username}:{password}"))
+            );
+            assert!(basic_credentials_match(
+                username,
+                password,
+                credential.as_bytes()
+            ));
+        }
+    }
 }
 
 fn format_httparse_request_version(version: Option<u8>) -> &'static str {

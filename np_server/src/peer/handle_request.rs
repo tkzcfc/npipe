@@ -104,6 +104,9 @@ impl Peer {
                 requested_transport_idle_timeout_secs,
                 GLOBAL_CONFIG.transport_idle_timeout_secs,
             );
+            let transport_min_connections = message
+                .transport_min_connections
+                .min(transport_max_connections);
             info!(
                 "transport negotiated, player_id:{}, client_max_connections:{}, server_max_connections:{}, negotiated_max_connections:{}, client_idle_timeout_secs:{}, server_idle_timeout_secs:{}, negotiated_idle_timeout_secs:{}",
                 user.id,
@@ -148,7 +151,12 @@ impl Peer {
                     self.connection_protocol(),
                 );
                 self.mark_control_connection();
-                player.configure_transport(transport_max_connections, transport_idle_timeout_secs)
+                player.configure_transport(
+                    transport_max_connections,
+                    transport_min_connections,
+                    transport_idle_timeout_secs,
+                    message.support_transport_close,
+                )
             };
 
             self.login_record_id = record_id;
@@ -176,6 +184,8 @@ impl Peer {
                 transport_max_connections,
                 transport_idle_timeout_secs,
                 support_inlet_status: true,
+                transport_min_connections,
+                support_transport_close: message.support_transport_close,
             }));
         }
 
@@ -256,7 +266,6 @@ impl Peer {
             let (rx, tx) = p.clone_traffic_counters();
             self.traffic_rx = Some(rx);
             self.traffic_tx = Some(tx);
-            self.last_recv_time = Some(p.clone_last_recv_time());
         }
 
         self.player = Some(player.clone());

@@ -367,7 +367,7 @@ impl SessionDelegate for Peer {
                     }
                 }
                 PeerConnectionKind::Forward => {
-                    p.remove_forward_connection(self.connection_id);
+                    p.remove_forward_connection(self.connection_id, self.session_id);
                 }
             }
         }

@@ -9,7 +9,7 @@ use np_proto::{
     generic,
     message_map::{encode_raw_message, get_message_id, get_message_size, MessageType},
 };
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
@@ -149,6 +149,18 @@ pub(super) async fn package_and_send_message<S>(
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
+    package_and_send_message_checked(writer, serial, message, None).await
+}
+
+pub(super) async fn package_and_send_message_checked<S>(
+    writer: Arc<Mutex<WriteHalf<S>>>,
+    serial: i32,
+    message: &MessageType,
+    closed: Option<&AtomicBool>,
+) -> anyhow::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
     if let Some(message_id) = get_message_id(message) {
         let message_size = get_message_size(message);
         let mut buf = Vec::with_capacity(message_size + 14);
@@ -159,12 +171,44 @@ where
         byteorder::WriteBytesExt::write_u32::<BigEndian>(&mut buf, message_id)?;
         encode_raw_message(message, &mut buf);
 
-        let mut w = writer.lock().await;
-        w.write_all(&buf).await?;
-        w.flush().await?;
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let writer = writer.lock().await;
+            anyhow::ensure!(
+                !closed.is_some_and(|flag| flag.load(Ordering::Acquire)),
+                "transport closed"
+            );
+            let mut guard = MessageWriteGuard {
+                writer,
+                closed,
+                complete: false,
+            };
+            guard.writer.write_all(&buf).await?;
+            guard.writer.flush().await?;
+            guard.complete = true;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .map_err(|_| anyhow!("transport write timed out"))??;
         Ok(())
     } else {
         Err(anyhow!("Message id not found"))
+    }
+}
+
+/// 在释放写锁前标记损坏状态，排队的写者不能继续写到半帧之后。
+struct MessageWriteGuard<'a, S: AsyncRead + AsyncWrite + Send + 'static> {
+    writer: tokio::sync::MutexGuard<'a, WriteHalf<S>>,
+    closed: Option<&'a AtomicBool>,
+    complete: bool,
+}
+
+impl<S: AsyncRead + AsyncWrite + Send + 'static> Drop for MessageWriteGuard<'_, S> {
+    fn drop(&mut self) {
+        if !self.complete {
+            if let Some(closed) = self.closed {
+                closed.store(true, Ordering::Release);
+            }
+        }
     }
 }
 

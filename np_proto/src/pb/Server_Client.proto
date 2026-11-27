@@ -19,6 +19,10 @@ message LoginAck {
   uint32 transport_idle_timeout_secs = 5;
   // 服务端是否支持接收 Client_Server.InletStatusNtf（旧服务端为 false，客户端不得发送）
   bool support_inlet_status = 6;
+  // 服务端确认保留的最小转发连接数（旧服务端为 0）
+  uint32 transport_min_connections = 7;
+  // 支持通过控制连接同步转发路径关闭
+  bool support_transport_close = 8;
 }
 
 // 管理员登录回复

@@ -1,6 +1,13 @@
 syntax = "proto3";
 package PB.Generic;
 
+// 通过控制连接同步一条转发路径的关闭；仅发送给已协商支持的对端。
+message TransportClosedNtf {
+  enum MsgId {None = 0; Id = 150016;}
+  uint64 connection_id = 1;
+  string reason = 2;
+}
+
 //通用成功
 message Success{
   enum MsgId { None=0; Id = 150001; }

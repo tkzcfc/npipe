@@ -29,6 +29,7 @@ pub enum MessageType {
     GenericI2oRecvDataResult(super::generic::I2oRecvDataResult),
     GenericI2oSendToData(super::generic::I2oSendToData),
     GenericO2iRecvDataFrom(super::generic::O2iRecvDataFrom),
+    GenericTransportClosedNtf(super::generic::TransportClosedNtf),
 }
 
 impl MessageType {
@@ -64,6 +65,7 @@ pub fn get_message_id(message: &MessageType) -> Option<u32> {
         MessageType::GenericI2oRecvDataResult(_) => Some(150013u32),
         MessageType::GenericI2oSendToData(_) => Some(150014u32),
         MessageType::GenericO2iRecvDataFrom(_) => Some(150015u32),
+        MessageType::GenericTransportClosedNtf(_) => Some(150016u32),
         _ => None,
     }
 }
@@ -170,6 +172,7 @@ pub fn decode_message(message_id: u32, bytes: &[u8]) -> Result<MessageType, Deco
             Ok(message) => Ok(MessageType::GenericO2iRecvDataFrom(message)),
             Err(err) => Err(err),
         },
+        150016u32 => super::generic::TransportClosedNtf::decode(bytes).map(MessageType::GenericTransportClosedNtf),
         _ => Err(DecodeError::new("unknown message id")),
     }
 }
@@ -201,6 +204,7 @@ pub fn encode_message(message: &MessageType) -> Option<(u32, Vec<u8>)> {
         MessageType::GenericI2oRecvDataResult(msg) => Some((150013u32, msg.encode_to_vec())),
         MessageType::GenericI2oSendToData(msg) => Some((150014u32, msg.encode_to_vec())),
         MessageType::GenericO2iRecvDataFrom(msg) => Some((150015u32, msg.encode_to_vec())),
+        MessageType::GenericTransportClosedNtf(msg) => Some((150016u32, msg.encode_to_vec())),
         _ => None,
     }
 }
@@ -232,6 +236,7 @@ pub fn get_message_size(message: &MessageType) -> usize {
         MessageType::GenericI2oRecvDataResult(msg) => msg.encoded_len(),
         MessageType::GenericI2oSendToData(msg) => msg.encoded_len(),
         MessageType::GenericO2iRecvDataFrom(msg) => msg.encoded_len(),
+        MessageType::GenericTransportClosedNtf(msg) => msg.encoded_len(),
         _ => 0,
     }
 }
@@ -263,6 +268,7 @@ pub fn encode_raw_message(message: &MessageType, buf: &mut impl BufMut) {
         MessageType::GenericI2oRecvDataResult(msg) => msg.encode_raw(buf),
         MessageType::GenericI2oSendToData(msg) => msg.encode_raw(buf),
         MessageType::GenericO2iRecvDataFrom(msg) => msg.encode_raw(buf),
+        MessageType::GenericTransportClosedNtf(msg) => msg.encode_raw(buf),
         _ => {}
     }
 }
@@ -295,6 +301,7 @@ pub fn serialize_to_json(message: &MessageType) -> serde_json::Result<String> {
         MessageType::GenericI2oRecvDataResult(msg) => serde_json::to_string(&msg),
         MessageType::GenericI2oSendToData(msg) => serde_json::to_string(&msg),
         MessageType::GenericO2iRecvDataFrom(msg) => serde_json::to_string(&msg),
+        MessageType::GenericTransportClosedNtf(msg) => serde_json::to_string(&msg),
         _ => Ok("null".into()),
     }
 }

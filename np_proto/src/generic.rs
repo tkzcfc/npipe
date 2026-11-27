@@ -227,6 +227,17 @@ pub struct O2iRecvDataFrom {
     #[prost(string, tag = "4")]
     pub remote_addr: ::prost::alloc::string::String,
 }
+/// 通过控制连接同步一条转发路径的关闭；仅发送给已协商支持的对端。
+#[cfg_attr(feature = "serde-serialize", derive(serde::Serialize, serde::Deserialize))]
+#[allow(clippy::derive_partial_eq_without_eq)]
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TransportClosedNtf {
+    /// @build_automatically_generate_message_id@  enum MsgId {None = 0; Id = 150016;}
+    #[prost(uint64, tag = "1")]
+    pub connection_id: u64,
+    #[prost(string, tag = "2")]
+    pub reason: ::prost::alloc::string::String,
+}
 /// 通用错误码
 #[cfg_attr(feature = "serde-serialize", derive(serde::Serialize, serde::Deserialize))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]

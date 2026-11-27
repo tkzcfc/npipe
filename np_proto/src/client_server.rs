@@ -20,6 +20,12 @@ pub struct LoginReq {
     /// 客户端请求的转发连接空闲关闭时间（秒）
     #[prost(uint32, tag = "5")]
     pub transport_idle_timeout_secs: u32,
+    /// 客户端请求保留的最小转发连接数
+    #[prost(uint32, tag = "6")]
+    pub transport_min_connections: u32,
+    /// 支持通过控制连接同步转发路径关闭
+    #[prost(bool, tag = "7")]
+    pub support_transport_close: bool,
 }
 /// 注册请求
 /// return Success | Error

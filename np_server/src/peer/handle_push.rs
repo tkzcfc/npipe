@@ -12,6 +12,18 @@ impl Peer {
         // 在 message 被 move 之前计算代理流量大小
         let proxy_bytes = get_message_size(&message) as u64 + 13;
 
+        if let MessageType::GenericTransportClosedNtf(ntf) = &message {
+            if self.connection_kind == PeerConnectionKind::Control {
+                if let Some(player) = &self.player {
+                    let mut player = player.write().await;
+                    if player.get_session_id() == self.session_id {
+                        player.peer_closed_forward_connection(ntf.connection_id);
+                    }
+                }
+            }
+            return Ok(());
+        }
+
         // 客户端入口监听状态上报
         if let MessageType::ClientServerInletStatusNtf(ntf) = &message {
             let Some(player) = &self.player else {
@@ -48,7 +60,7 @@ impl Peer {
             return Ok(());
         }
 
-        let proxy_session_id = message_bridge::pb_proxy_session_id(&message);
+        let proxy_session_id = message_bridge::pb_proxy_session_key(&message);
         let proxy_is_disconnect = message_bridge::pb_proxy_is_disconnect(&message);
 
         if let Some((msg, tunnel_id)) = message_bridge::pb_2_proxy_message(message) {
@@ -59,22 +71,6 @@ impl Peer {
             // 统计入站代理流量
             if let Some(ref rx) = self.traffic_rx {
                 rx.fetch_add(proxy_bytes, Ordering::Relaxed);
-            }
-            if self.connection_kind == PeerConnectionKind::Forward {
-                if let (Some(player), Some(session_id)) = (&self.player, proxy_session_id) {
-                    if proxy_is_disconnect {
-                        player.write().await.unbind_forward_session(session_id);
-                    } else if !player
-                        .read()
-                        .await
-                        .touch_forward_session(session_id, self.connection_id)
-                    {
-                        player
-                            .write()
-                            .await
-                            .bind_forward_session(session_id, self.connection_id);
-                    }
-                }
             }
             // 当前推送连接所属的玩家 ID，用于租户校验
             let my_player_id = self.player.as_ref().unwrap().read().await.get_player_id();
@@ -102,6 +98,22 @@ impl Peer {
                         "reject cross-tenant proxy push: player={my_player_id}, tunnel={id}, expected_owner={from_player_id}"
                     );
                     return Ok(());
+                }
+                if let (Some(player), Some(session_id)) = (&self.player, proxy_session_id) {
+                    if proxy_is_disconnect {
+                        // 故障路径的断开通知也允许通过控制连接完成清理。
+                        player.write().await.unbind_forward_session(session_id);
+                    } else if self.connection_kind == PeerConnectionKind::Forward
+                        && !player
+                            .read()
+                            .await
+                            .touch_forward_session(session_id, self.connection_id)
+                    {
+                        player
+                            .write()
+                            .await
+                            .bind_forward_session(session_id, self.connection_id);
+                    }
                 }
                 ProxyManager::send_proxy_message(from_player_id, to_player_id, id, msg).await;
             }

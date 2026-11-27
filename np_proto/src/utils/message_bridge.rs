@@ -122,7 +122,37 @@ pub fn is_i2o_message(proxy_message: &ProxyMessage) -> bool {
     }
 }
 
-/// 从 PB 代理消息中提取代理会话 ID。
+/// 会话 ID 仅在创建它的进程内唯一；共享连接上的路由必须同时包含隧道 ID。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct ProxySessionKey {
+    pub tunnel_id: u32,
+    pub session_id: u32,
+}
+
+impl std::fmt::Display for ProxySessionKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.tunnel_id, self.session_id)
+    }
+}
+
+pub fn pb_proxy_session_key(message: &MessageType) -> Option<ProxySessionKey> {
+    let (tunnel_id, session_id) = match message {
+        MessageType::GenericI2oConnect(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericO2iConnect(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericI2oSendData(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericO2iRecvData(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericI2oDisconnect(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericO2iDisconnect(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericO2iSendDataResult(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericI2oRecvDataResult(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericI2oSendToData(msg) => (msg.tunnel_id, msg.session_id),
+        MessageType::GenericO2iRecvDataFrom(msg) => (msg.tunnel_id, msg.session_id),
+        _ => return None,
+    };
+    Some(ProxySessionKey { tunnel_id, session_id })
+}
+
+/// 从 PB 代理消息中提取代理会话 ID。连接池路由请使用 `pb_proxy_session_key`。
 pub fn pb_proxy_session_id(message: &MessageType) -> Option<u32> {
     match message {
         MessageType::GenericI2oConnect(msg) => Some(msg.session_id),
@@ -142,6 +172,55 @@ pub fn pb_proxy_session_id(message: &MessageType) -> Option<u32> {
 /// 判断 PB 代理消息是否表示会话断开。
 pub fn pb_proxy_is_disconnect(message: &MessageType) -> bool {
     matches!(message, MessageType::GenericI2oDisconnect(_) | MessageType::GenericO2iDisconnect(_))
+}
+
+#[cfg(test)]
+mod tests {
+    use prost::Message;
+
+    #[derive(Clone, PartialEq, Message)]
+    struct LegacyPoolSettings {
+        #[prost(uint32, tag = "4")]
+        transport_max_connections: u32,
+    }
+
+    #[test]
+    fn minimum_connection_negotiation_is_wire_compatible_with_older_peers() {
+        let legacy = LegacyPoolSettings { transport_max_connections: 4 }.encode_to_vec();
+        assert_eq!(crate::client_server::LoginReq::decode(legacy.as_slice()).unwrap().transport_min_connections, 0);
+        assert_eq!(crate::server_client::LoginAck::decode(legacy.as_slice()).unwrap().transport_min_connections, 0);
+        assert!(!crate::client_server::LoginReq::decode(legacy.as_slice()).unwrap().support_transport_close);
+        assert!(!crate::server_client::LoginAck::decode(legacy.as_slice()).unwrap().support_transport_close);
+        let request = crate::client_server::LoginReq {
+            transport_max_connections: 4,
+            transport_min_connections: 2,
+            support_transport_close: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        let response = crate::server_client::LoginAck {
+            transport_max_connections: 4,
+            transport_min_connections: 2,
+            support_transport_close: true,
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert_eq!(LegacyPoolSettings::decode(request.as_slice()).unwrap().transport_max_connections, 4);
+        assert_eq!(LegacyPoolSettings::decode(response.as_slice()).unwrap().transport_max_connections, 4);
+    }
+
+    #[test]
+    fn path_retirement_notification_round_trips_through_the_message_map() {
+        use crate::message_map::{decode_message, encode_message, MessageType};
+        let message = MessageType::GenericTransportClosedNtf(crate::generic::TransportClosedNtf {
+            connection_id: 123,
+            reason: "idle".into(),
+        });
+        let (id, bytes) = encode_message(&message).unwrap();
+        assert_eq!(id, 150016);
+        assert!(matches!(decode_message(id, &bytes).unwrap(),
+            MessageType::GenericTransportClosedNtf(msg) if msg.connection_id == 123 && msg.reason == "idle"));
+    }
 }
 
 impl From<generic::I2oConnect> for ProxyMessage {

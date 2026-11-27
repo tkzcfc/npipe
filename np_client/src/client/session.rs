@@ -12,6 +12,7 @@ use np_proto::client_server::{InletStatusNtf, LoginReq};
 use np_proto::message_map::{self, MessageType};
 use np_proto::server_client::ModifyTunnelNtf;
 use np_proto::utils::message_bridge;
+use np_proto::utils::message_bridge::ProxySessionKey;
 use std::collections::HashMap;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
@@ -46,6 +47,8 @@ where
     pub outlets: Arc<DashMap<u32, Arc<Outlet>>>,
     /// 当前启动的代理入口集合，key 为隧道 ID。
     pub inlets: Arc<DashMap<u32, Inlet>>,
+    /// 实际启动配置独立于脱敏后的显示描述。
+    pub inlet_configs: HashMap<u32, Tunnel>,
     /// 服务端下发的隧道快照，key 为隧道 ID。
     pub tunnels: HashMap<u32, Tunnel>,
     /// 服务端是否支持接收入口状态上报（旧服务端不支持，发送会导致断线）。
@@ -62,7 +65,7 @@ where
     /// 运行完整的客户端生命周期：登录 → 预热 → 事件循环 + 心跳。
     ///
     /// 先启动控制连接读取任务，使登录期间就能接收事件。
-    /// 登录成功后预热转发路径，再进入主循环。
+    /// 登录成功后并行预热转发路径，不阻塞主循环和心跳。
     ///
     /// 退出时会停掉控制连接读任务、空闲清理任务和全部转发路径，
     /// 避免 JoinHandle 被 drop 后任务仍阻塞在 read 上，拖住底层连接。
@@ -92,7 +95,10 @@ where
         }
 
         // 3. 预热转发路径
-        self.transport.warm_up().await;
+        let warming_transport = self.transport.clone();
+        let mut warmup_guard = TaskGuard::new(tokio::spawn(async move {
+            warming_transport.warm_up().await;
+        }));
 
         // 4. 主事件循环 + 心跳
         let transport = self.transport.clone();
@@ -112,6 +118,7 @@ where
         if control_read_finished {
             read_guard.detach();
         }
+        warmup_guard.stop().await;
 
         // 5. 停掉后台任务、本地隧道和转发连接
         self.teardown(&mut read_guard, &mut cleanup_guard).await;
@@ -146,6 +153,8 @@ where
                     password: self.password.clone(),
                     transport_max_connections: self.transport_max_connections,
                     transport_idle_timeout_secs: self.transport_idle_timeout_secs,
+                    transport_min_connections: self.transport.min_connections(),
+                    support_transport_close: true,
                 }),
             )
             .await?;
@@ -177,6 +186,7 @@ where
                     // 转发路径在登录期间关闭——忽略
                     debug!("forward path closed during login: {}", reason);
                 }
+                TransportEvent::ProxyFailed { .. } => {}
             }
         }
     }
@@ -212,7 +222,9 @@ where
                     .configure_from_login(
                         msg.transport_token.clone(),
                         msg.transport_max_connections,
+                        msg.transport_min_connections,
                         msg.transport_idle_timeout_secs,
+                        msg.support_transport_close,
                     )
                     .await;
                 self.sync_tunnels(&msg.tunnel_list).await;
@@ -248,9 +260,39 @@ where
                     );
                     self.transport.remove_path(path_id).await;
                 }
+                TransportEvent::ProxyFailed { key, reason } => {
+                    self.on_proxy_failed(key, &reason).await?
+                }
             }
         }
         Ok(())
+    }
+
+    async fn on_proxy_failed(&self, key: ProxySessionKey, reason: &str) -> anyhow::Result<()> {
+        warn!("closing proxy session {key}: {reason}");
+        let Some(tunnel) = self.tunnels.get(&key.tunnel_id) else {
+            return Ok(());
+        };
+        let remote = if tunnel.receiver == self.player_id {
+            if let Some(inlet) = self.inlets.get(&key.tunnel_id) {
+                inlet
+                    .input(ProxyMessage::O2iDisconnect(key.session_id))
+                    .await;
+            }
+            ProxyMessage::I2oDisconnect(key.session_id)
+        } else if tunnel.sender == self.player_id {
+            if let Some(outlet) = self.outlets.get(&key.tunnel_id) {
+                outlet
+                    .input(ProxyMessage::I2oDisconnect(key.session_id))
+                    .await;
+            }
+            ProxyMessage::O2iDisconnect(key.session_id)
+        } else {
+            return Ok(());
+        };
+        // 数据路径已失效，使用独立控制连接通知对端关闭同一字节流。
+        let message = message_bridge::proxy_message_2_pb(remote, key.tunnel_id);
+        self.transport.send_control_message(0, &message).await
     }
 
     async fn on_recv_frame(&mut self, incoming: IncomingFrame) -> anyhow::Result<()> {
@@ -302,6 +344,11 @@ where
     /// 处理服务端推送消息。
     async fn handle_push(&mut self, message: MessageType) -> anyhow::Result<()> {
         match message {
+            MessageType::GenericTransportClosedNtf(msg) => {
+                self.transport
+                    .peer_closed_path(msg.connection_id, &msg.reason)
+                    .await;
+            }
             MessageType::ServerClientDisconnectNtf(msg) => {
                 return Err(anyhow!("server disconnected: {}", msg.reason));
             }
@@ -405,12 +452,11 @@ where
             .iter()
             .filter(|entry| {
                 let id = *entry.key();
-                let inlet = entry.value();
                 !tunnels.iter().any(|tunnel| {
                     id == tunnel.id
                         && tunnel.enabled
                         && tunnel.receiver == self.player_id
-                        && &inlet_description(tunnel) == inlet.description()
+                        && self.inlet_configs.get(&id) == Some(tunnel)
                 })
             })
             .map(|entry| *entry.key())
@@ -418,6 +464,7 @@ where
 
         for key in keys_to_remove {
             if let Some((_, mut inlet)) = self.inlets.remove(&key) {
+                self.inlet_configs.remove(&key);
                 debug!("- inlet({}) stopping", inlet.description());
                 inlet.stop().await;
                 debug!("- inlet({}) stopped", inlet.description());
@@ -545,6 +592,7 @@ where
                     } else {
                         debug!("+ inlet({})", inlet.description());
                         self.inlets.insert(tunnel.id, inlet);
+                        self.inlet_configs.insert(tunnel.id, tunnel.clone());
                         self.report_inlet_status(tunnel.id, true, String::new(), &source)
                             .await;
                     }
@@ -654,7 +702,7 @@ fn inlet_description(tunnel: &Tunnel) -> String {
     };
 
     format!(
-        "tunnel#{}[{}] {} -> {} sender:{} receiver:{} enabled:{} compressed:{} encrypt:{} auth:{}:{} mapping:[{}]",
+        "tunnel#{}[{}] {} -> {} sender:{} receiver:{} enabled:{} compressed:{} encrypt:{} auth:{} mapping:[{}]",
         tunnel.id,
         fmt_tunnel_type(tunnel.tunnel_type),
         fmt_point(&tunnel.source),
@@ -664,8 +712,115 @@ fn inlet_description(tunnel: &Tunnel) -> String {
         tunnel.enabled,
         tunnel.is_compressed,
         if tunnel.encryption_method.is_empty() { "none" } else { &tunnel.encryption_method },
-        tunnel.username,
-        tunnel.password,
+        !tunnel.username.is_empty() || !tunnel.password.is_empty(),
         custom_mapping,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{duplex, AsyncReadExt, DuplexStream};
+    use tokio::sync::Mutex;
+
+    fn session() -> (
+        ClientSession<DuplexStream>,
+        tokio::task::JoinHandle<()>,
+        DuplexStream,
+    ) {
+        let (stream, peer) = duplex(8192);
+        let (_, writer) = tokio::io::split(stream);
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let (transport, cleanup) = ClientTransport::new(
+            Arc::new(Mutex::new(writer)),
+            Arc::new(|| Box::pin(async { anyhow::bail!("unexpected connect") })),
+            tx,
+            0,
+        );
+        (
+            ClientSession {
+                transport,
+                username: String::new(),
+                password: String::new(),
+                transport_max_connections: 0,
+                transport_idle_timeout_secs: 60,
+                player_id: 1,
+                outlets: Arc::new(DashMap::new()),
+                inlets: Arc::new(DashMap::new()),
+                inlet_configs: HashMap::new(),
+                tunnels: HashMap::new(),
+                support_inlet_status: false,
+            },
+            cleanup,
+            peer,
+        )
+    }
+
+    fn tunnel() -> Tunnel {
+        Tunnel {
+            id: 7,
+            sender: 2,
+            receiver: 1,
+            enabled: true,
+            source: Some(TunnelPoint {
+                addr: "127.0.0.1:0".into(),
+                ..Default::default()
+            }),
+            endpoint: Some(TunnelPoint {
+                addr: "127.0.0.1:80".into(),
+                ..Default::default()
+            }),
+            username: "private-proxy-user".into(),
+            password: "private-proxy-password".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn redacted_descriptions_still_restart_inlets_when_credentials_change() {
+        let (mut session, cleanup, _peer) = session();
+        let mut config = tunnel();
+        let description = inlet_description(&config);
+        assert!(!description.contains(&config.username));
+        assert!(!description.contains(&config.password));
+        session.sync_tunnels(&[config.clone()]).await;
+        assert!(session.inlets.contains_key(&config.id));
+        config.password = "changed-secret".into();
+        assert_eq!(description, inlet_description(&config));
+        session.sync_tunnels(&[config.clone()]).await;
+        assert_eq!(session.inlet_configs.get(&config.id), Some(&config));
+        session.sync_tunnels(&[]).await;
+        assert!(session.inlet_configs.is_empty());
+        session.transport.request_shutdown();
+        cleanup.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_proxy_notifies_remote_over_control_connection() {
+        let (mut session, cleanup, mut peer) = session();
+        let config = tunnel();
+        session.tunnels.insert(config.id, config);
+        session
+            .on_proxy_failed(
+                ProxySessionKey {
+                    tunnel_id: 7,
+                    session_id: 42,
+                },
+                "injected failure",
+            )
+            .await
+            .unwrap();
+        let mut header = [0; 5];
+        peer.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[0], 33);
+        let len = BigEndian::read_u32(&header[1..]) as usize;
+        let mut frame = vec![0; len];
+        peer.read_exact(&mut frame).await.unwrap();
+        let message_id = BigEndian::read_u32(&frame[4..8]);
+        let message = message_map::decode_message(message_id, &frame[8..]).unwrap();
+        assert!(matches!(message, MessageType::GenericI2oDisconnect(ref msg)
+            if msg.tunnel_id == 7 && msg.session_id == 42));
+        session.transport.request_shutdown();
+        cleanup.await.unwrap();
+    }
 }

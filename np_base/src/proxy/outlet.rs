@@ -20,6 +20,7 @@ use tokio::net::{TcpStream, UdpSocket};
 use tokio::select;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::sync::{broadcast, mpsc, Notify, OwnedSemaphorePermit, RwLock, Semaphore};
+use tokio_util::sync::CancellationToken;
 
 struct SessionInfo {
     sender: InputSenderType,
@@ -27,11 +28,26 @@ struct SessionInfo {
 }
 
 type SessionInfoMap = Arc<DashMap<u32, SessionInfo>>;
+type PendingConnections = Arc<DashMap<u32, CancellationToken>>;
+
+/// Keep a connection cancellable until its session has been registered.
+struct PendingConnection {
+    connections: PendingConnections,
+    session_id: u32,
+    cancel: CancellationToken,
+}
+
+impl Drop for PendingConnection {
+    fn drop(&mut self) {
+        self.connections.remove(&self.session_id);
+    }
+}
 
 const MAX_OUTLET_CONNECTIONS: usize = 1024;
 
 pub struct Outlet {
     session_info_map: SessionInfoMap,
+    pending_connections: PendingConnections,
     description: String,
     notify_shutdown: RwLock<Option<broadcast::Sender<()>>>,
     receiver_shutdown: broadcast::Receiver<()>,
@@ -53,6 +69,7 @@ impl Outlet {
 
         let outlet = Arc::new(Self {
             session_info_map: Arc::new(DashMap::new()),
+            pending_connections: Arc::new(DashMap::new()),
             description,
             notify_shutdown: RwLock::new(Some(notify_shutdown)),
             receiver_shutdown: receiver_shutdown.resubscribe(),
@@ -86,6 +103,9 @@ impl Outlet {
         let notify_shutdown = self.notify_shutdown.write().await.take();
         if let Some(notify_shutdown) = notify_shutdown {
             drop(notify_shutdown);
+            for pending in self.pending_connections.iter() {
+                pending.cancel();
+            }
 
             // 先订阅再检查计数，避免竞态：
             // 若先 load() 得到 > 0，再调用 notified()，恰好在两者之间最后一个会话
@@ -153,8 +173,23 @@ impl Outlet {
                         .await;
                     return Ok(());
                 };
+                let cancel = CancellationToken::new();
+                match self.pending_connections.entry(session_id) {
+                    dashmap::mapref::entry::Entry::Vacant(entry) => {
+                        entry.insert(cancel.clone());
+                    }
+                    dashmap::mapref::entry::Entry::Occupied(_) => {
+                        return Err(anyhow!("connection already pending: {session_id}"));
+                    }
+                }
+                let pending = PendingConnection {
+                    connections: self.pending_connections.clone(),
+                    session_id,
+                    cancel: cancel.clone(),
+                };
+                let mut connection_shutdown = shutdown_receiver.resubscribe();
                 tokio::spawn(async move {
-                    if let Err(err) = Self::on_i2o_connect(
+                    let connection = Self::on_i2o_connect(
                         session_info_map,
                         session_id,
                         InletProxyType::from_u32(tunnel_type as u32),
@@ -168,9 +203,17 @@ impl Outlet {
                         session_count,
                         all_sessions_closed,
                         permit,
-                    )
-                    .await
-                    {
+                        pending,
+                    );
+                    let result = select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = connection_shutdown.recv() => return,
+                        result = tokio::time::timeout(Duration::from_secs(30), connection) => {
+                            result.unwrap_or_else(|_| Err(anyhow!("target connection timed out")))
+                        }
+                    };
+                    if let Err(err) = result {
                         error!(
                             "Failed to connect to {}, error: {}, remote client addr {}",
                             addr, err, client_addr
@@ -271,8 +314,17 @@ impl Outlet {
 
     async fn on_i2o_disconnect(&self, session_id: u32) -> anyhow::Result<()> {
         info!("disconnect session: {session_id}");
+        if let Some(pending) = self.pending_connections.get(&session_id) {
+            pending.cancel();
+        }
         if let Some((_, client)) = self.session_info_map.remove(&session_id) {
             client.sender.send(WriterMessage::Close)?;
+        } else {
+            // Also acknowledge cancellation before the target connection exists.
+            let _ = self
+                .output
+                .send(ProxyMessage::O2iDisconnect(session_id))
+                .await;
         }
         Ok(())
     }
@@ -306,6 +358,7 @@ impl Outlet {
         session_count: Arc<AtomicUsize>,
         all_sessions_closed: Arc<Notify>,
         connect_permit: OwnedSemaphorePermit,
+        pending: PendingConnection,
     ) -> anyhow::Result<()> {
         if session_info_map.contains_key(&session_id) {
             return Err(anyhow!("repeated connection: session_id:{session_id}"));
@@ -349,6 +402,7 @@ impl Outlet {
                         session_count,
                         all_sessions_closed,
                         connect_permit,
+                        pending,
                     )),
                     shutdown_receiver,
                     stream,
@@ -380,6 +434,7 @@ impl Outlet {
                         session_count,
                         all_sessions_closed,
                         connect_permit,
+                        pending,
                     )),
                     None,
                     shutdown_receiver,
@@ -404,6 +459,7 @@ struct OutletSession {
     session_count: Arc<AtomicUsize>,
     all_sessions_closed: Arc<Notify>,
     _connect_permit: OwnedSemaphorePermit,
+    pending: Option<PendingConnection>,
 }
 
 impl OutletSession {
@@ -415,6 +471,7 @@ impl OutletSession {
         session_count: Arc<AtomicUsize>,
         all_sessions_closed: Arc<Notify>,
         connect_permit: OwnedSemaphorePermit,
+        pending: PendingConnection,
     ) -> Self {
         Self {
             session_info_map,
@@ -425,6 +482,7 @@ impl OutletSession {
             session_count,
             all_sessions_closed,
             _connect_permit: connect_permit,
+            pending: Some(pending),
         }
     }
 }
@@ -438,6 +496,16 @@ impl SessionDelegate for OutletSession {
         tx: UnboundedSender<WriterMessage>,
     ) -> anyhow::Result<()> {
         trace!("outlet on session({session_id}) start {addr}");
+        let cancel = self
+            .pending
+            .as_ref()
+            .expect("session starts once")
+            .cancel
+            .clone();
+        if cancel.is_cancelled() {
+            self.pending.take();
+            return Err(anyhow!("target connection cancelled"));
+        }
         self.session_id = session_id;
         self.session_info_map.insert(
             session_id,
@@ -449,14 +517,21 @@ impl SessionDelegate for OutletSession {
 
         // 先发送成功通知再计数；若发送失败则 net_session::run 不会调用 on_session_close，
         // 提前计数会导致 session_count 永久偏高，使 stop() 等满超时。
-        if let Err(err) = self
-            .output
-            .send(ProxyMessage::O2iConnect(session_id, true, "".to_string()))
-            .await
-        {
+        let result = select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow!("target connection cancelled")),
+            result = self.output.send(ProxyMessage::O2iConnect(session_id, true, "".to_string())) => {
+                result.map_err(|err| anyhow!("on_session_start: {err}"))
+            }
+        };
+        self.pending.take();
+        if let Err(err) = result {
             self.session_info_map.remove(&session_id);
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            Err(anyhow!("on_session_start: {}", err))
+            let _ = self
+                .output
+                .send(ProxyMessage::O2iDisconnect(session_id))
+                .await;
+            Err(err)
         } else {
             // 只有成功时才增加计数，与 on_session_close 的 fetch_sub 对称
             self.session_count.fetch_add(1, Ordering::AcqRel);
@@ -511,5 +586,113 @@ impl SessionDelegate for OutletSession {
             self.on_recv_frame(frame).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn disconnect_cancels_a_target_before_the_connect_task_runs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (output, mut received) = mpsc::unbounded_channel();
+        let callback: OutputFuncType = Arc::new(move |message| {
+            let output = output.clone();
+            Box::pin(async move {
+                let _ = output.send(message);
+            })
+        });
+        let outlet = Outlet::new(callback, "cancellation test".into());
+        outlet
+            .input_internal(ProxyMessage::I2oConnect(
+                7,
+                InletProxyType::TCP as u8,
+                true,
+                false,
+                listener.local_addr().unwrap().to_string(),
+                String::new(),
+                String::new(),
+                "127.0.0.1:12345".into(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outlet.pending_connections.len(), 1);
+        outlet
+            .input_internal(ProxyMessage::I2oDisconnect(7))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iDisconnect(7))
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(outlet.pending_connections.is_empty());
+        assert!(outlet.session_info_map.is_empty());
+        assert_eq!(
+            outlet.connect_permits.available_permits(),
+            MAX_OUTLET_CONNECTIONS
+        );
+        outlet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_registration_does_not_publish_a_success_or_leak_counts() {
+        let sessions = Arc::new(DashMap::new());
+        let pending_connections = Arc::new(DashMap::new());
+        let cancel = CancellationToken::new();
+        pending_connections.insert(7, cancel.clone());
+        let pending = PendingConnection {
+            connections: pending_connections.clone(),
+            session_id: 7,
+            cancel: cancel.clone(),
+        };
+        let count = Arc::new(AtomicUsize::new(0));
+        let permits = Arc::new(Semaphore::new(1));
+        let (output, mut received) = mpsc::channel(1);
+        output
+            .send(ProxyMessage::O2iSendDataResult(99, 0))
+            .await
+            .unwrap();
+        let mut session = OutletSession::new(
+            sessions.clone(),
+            SessionCommonInfo::from_method_name(false, false, String::new()),
+            output,
+            InletProxyType::TCP,
+            count.clone(),
+            Arc::new(Notify::new()),
+            permits.clone().acquire_owned().await.unwrap(),
+            pending,
+        );
+        let (writer, _writes) = mpsc::unbounded_channel();
+        let startup = tokio::spawn(async move {
+            session
+                .on_session_start(7, &"127.0.0.1:12345".parse().unwrap(), writer)
+                .await
+        });
+        tokio::task::yield_now().await;
+        assert!(sessions.contains_key(&7));
+        cancel.cancel();
+        received.recv().await.unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), startup)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        assert!(matches!(
+            received.recv().await,
+            Some(ProxyMessage::O2iDisconnect(7))
+        ));
+        assert!(sessions.is_empty());
+        assert!(pending_connections.is_empty());
+        assert_eq!(count.load(Ordering::Acquire), 0);
+        assert_eq!(permits.available_permits(), 1);
     }
 }

@@ -2,19 +2,23 @@
 """
 Transport smoke test for npipe.
 
-This script starts np_server with a temporary SQLite database, creates a test
-player through the Admin API, then starts np_client and verifies that transport
-negotiation succeeds.
+This script starts np_server with a temporary SQLite database, creates test
+players and two tunnels through the Admin API, then verifies negotiation and
+bidirectional payload delivery between two independent np_client processes.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import json
 import os
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -86,15 +90,17 @@ def _write_server_config(
     log_dir: Path,
     max_connections: int,
     idle_timeout_secs: int,
+    transport: str = "tcp",
+    tls: bool = False,
 ) -> None:
     config = {
         "database_url": f"sqlite://{db_path.as_posix()}?mode=rwc",
-        "listen_addr": f"tcp://127.0.0.1:{tcp_port}",
+        "listen_addr": f"{transport}://127.0.0.1:{tcp_port}",
         "illegal_traffic_forward": "",
         "illegal_traffic_forward_rules": [],
-        "enable_tls": False,
-        "tls_cert": "./cert.pem",
-        "tls_key": "./server.key.pem",
+        "enable_tls": tls,
+        "tls_cert": str(path.parent / "cert.pem"),
+        "tls_key": str(path.parent / "server.key.pem"),
         "web_base_dir": "./dist",
         "web_addr": f"127.0.0.1:{web_port}",
         "web_enable_tls": False,
@@ -144,6 +150,72 @@ def _wait_for_log(path: Path, needle: str, timeout: float) -> bool:
     return False
 
 
+class EchoHandler(socketserver.BaseRequestHandler):
+    def handle(self) -> None:
+        self.request.settimeout(10)
+        while data := self.request.recv(65536):
+            self.request.sendall(data)
+
+
+def _exchange(port: int, sequence: int) -> int:
+    with socket.create_connection(("127.0.0.1", port), timeout=10) as connection:
+        total = 0
+        for _ in range(16):
+            payload = sequence.to_bytes(4, "big") + os.urandom(65532)
+            connection.sendall(payload)
+            received = bytearray()
+            while len(received) < len(payload):
+                chunk = connection.recv(len(payload) - len(received))
+                if not chunk:
+                    raise RuntimeError("proxy stream ended before the complete response")
+                received.extend(chunk)
+            if received != payload:
+                raise RuntimeError("proxy payload mismatch")
+            total += len(payload)
+        return total
+
+
+def _wait_for_inlet(port: int, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.25):
+                return
+        except OSError:
+            time.sleep(0.1)
+    raise RuntimeError(f"inlet {port} did not start")
+
+
+def _write_certificate(directory: Path) -> None:
+    config = directory / "openssl.cnf"
+    config.write_text("""[req]
+distinguished_name=dn
+prompt=no
+[dn]
+CN=localhost
+[ca]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+[server]
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=DNS:localhost,IP:127.0.0.1
+""", encoding="utf-8")
+    subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+        "-days", "1", "-config", str(config), "-extensions", "ca",
+        "-subj", "/CN=npipe smoke CA", "-out", str(directory / "root-ca.pem"),
+        "-keyout", str(directory / "root-ca.key.pem")], check=True, capture_output=True)
+    subprocess.run(["openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+        "-config", str(config), "-subj", "/CN=localhost", "-out", str(directory / "server.csr"),
+        "-keyout", str(directory / "server.key.pem")], check=True, capture_output=True)
+    subprocess.run(["openssl", "x509", "-req", "-in", str(directory / "server.csr"),
+        "-CA", str(directory / "root-ca.pem"), "-CAkey", str(directory / "root-ca.key.pem"),
+        "-CAcreateserial", "-days", "1", "-extfile", str(config), "-extensions", "server",
+        "-out", str(directory / "cert.pem")], check=True, capture_output=True)
+
+
 def run_smoke(args: argparse.Namespace) -> None:
     server_bin = _binary_path("np_server", args.server_bin)
     client_bin = _binary_path("np_client", args.client_bin)
@@ -154,6 +226,7 @@ def run_smoke(args: argparse.Namespace) -> None:
     web_port = args.web_port or _free_port()
     temp_root = Path(args.temp_dir) if args.temp_dir else Path(tempfile.mkdtemp(prefix="npipe-transport-smoke-"))
     temp_root.mkdir(parents=True, exist_ok=True)
+    tls = args.tls or args.transport == "quic"
 
     db_path = temp_root / "smoke.db"
     config_path = temp_root / "server.json"
@@ -170,10 +243,17 @@ def run_smoke(args: argparse.Namespace) -> None:
         server_runtime_log_dir,
         args.max_connections,
         args.idle_timeout_secs,
+        args.transport,
+        tls,
     )
 
-    server = _start_server(server_bin, config_path, server_log)
-    try:
+    with ExitStack() as stack:
+        if not args.keep_temp and args.temp_dir is None:
+            stack.callback(shutil.rmtree, temp_root, ignore_errors=True)
+        if tls:
+            _write_certificate(temp_root)
+        server = _start_server(server_bin, config_path, server_log)
+        stack.callback(_stop_process, server)
         api = AdminAPI(
             base_url=f"http://127.0.0.1:{web_port}",
             username="smoke_admin",
@@ -181,77 +261,111 @@ def run_smoke(args: argparse.Namespace) -> None:
         )
         _wait_for_admin(api, args.startup_timeout)
 
-        existing = api.find_player_by_username(args.username)
-        if existing is None:
-            result = api.add_player(args.username, args.password)
-            if result.get("code") != 0:
-                raise RuntimeError(f"add_player failed: {result}")
+        users = [args.username, f"{args.username}_out"]
+        players = []
+        for user in users:
+            player = api.find_player_by_username(user)
+            if player is None:
+                result = api.add_player(user, args.password)
+                if result.get("code") != 0:
+                    raise RuntimeError(f"add_player failed: {result}")
+                player = api.find_player_by_username(user)
+            if player is None:
+                raise RuntimeError(f"missing player after creation: {user}")
+            players.append(player)
 
-        client_cmd = [
+        echo = socketserver.ThreadingTCPServer(("127.0.0.1", 0), EchoHandler)
+        echo.daemon_threads = True
+        stack.callback(echo.server_close)
+        threading.Thread(target=echo.serve_forever, daemon=True).start()
+        stack.callback(echo.shutdown)
+        inlet_ports = [_free_port()]
+        while len(inlet_ports) < 2:
+            port = _free_port()
+            if port not in inlet_ports:
+                inlet_ports.append(port)
+        for index, port in enumerate(inlet_ports):
+            result = api.add_tunnel(source=f"127.0.0.1:{port}",
+                endpoint=f"127.0.0.1:{echo.server_address[1]}", tunnel_type=0,
+                sender=players[1]["id"], receiver=players[0]["id"],
+                description=f"transport-smoke-{index}")
+            if result.get("code") != 0:
+                raise RuntimeError(f"add_tunnel failed: {result}")
+
+        base_cmd = [
             str(client_bin),
             "run",
             "--server",
-            f"tcp://127.0.0.1:{tcp_port}",
-            "--username",
-            args.username,
+            f"{args.transport}://127.0.0.1:{tcp_port}",
             "--password",
             args.password,
             "--transport-max-connections",
             str(args.max_connections),
+            "--transport-min-connections",
+            str(args.min_connections),
             "--transport-idle-timeout-secs",
             str(args.idle_timeout_secs),
             "--log-level",
             "debug",
             "--base-log-level",
             "error",
-            "--log-dir",
-            (temp_root / "client-logs").as_posix(),
         ]
-        client_log_file = client_log.open("w", encoding="utf-8")
-        client = subprocess.Popen(
-            client_cmd,
-            cwd=ROOT_DIR,
-            stdout=client_log_file,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        try:
-            if not _wait_for_log(client_log, "Login successful", args.client_run_secs):
+        if tls:
+            base_cmd += ["--enable-tls", "--ca-cert", str(temp_root / "root-ca.pem"),
+                "--tls-server-name", "localhost"]
+        clients, client_logs = [], []
+        for index, user in enumerate(users):
+            log = client_log if index == 0 else temp_root / "outlet-client.log"
+            client_logs.append(log)
+            output = stack.enter_context(log.open("w", encoding="utf-8"))
+            cmd = base_cmd + ["--username", user, "--log-dir", str(temp_root / f"client-{index}-logs")]
+            client = subprocess.Popen(cmd, cwd=ROOT_DIR, stdout=output, stderr=subprocess.STDOUT, text=True)
+            clients.append(client)
+            stack.callback(_stop_process, client)
+            if not _wait_for_log(log, "login successful", args.startup_timeout):
                 raise RuntimeError("client did not report successful login")
 
-            player = api.find_player_by_username(args.username)
+            player = api.find_player_by_username(user)
             if player is None:
                 raise RuntimeError("player_list did not include smoke user")
-            if player.get("connection_protocol") != "tcp":
+            if player.get("connection_protocol") != args.transport:
                 raise RuntimeError(
-                    "player_list did not report tcp connection protocol: "
+                    "player_list reported unexpected connection protocol: "
                     f"{player.get('connection_protocol')!r}"
                 )
 
-            deadline = time.time() + args.client_run_secs
-            while time.time() < deadline and client.poll() is None:
-                time.sleep(0.25)
-        finally:
-            _stop_process(client)
-            client_log_file.close()
+        for port in inlet_ports:
+            _wait_for_inlet(port, args.startup_timeout)
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            jobs = [executor.submit(_exchange, inlet_ports[i % 2], i) for i in range(4)]
+            transferred = sum(job.result() for job in jobs)
+        time.sleep(args.client_run_secs)
+        if any(client.poll() is not None for client in clients):
+            raise RuntimeError("client exited unexpectedly")
+        # 再次传输，验证空闲回收/心跳之后仍可使用转发池。
+        transferred += _exchange(inlet_ports[0], 99)
 
-        combined_logs = "\n".join([_read_text(server_log), _read_text(client_log)])
+        combined_logs = "\n".join([_read_text(server_log)] + [_read_text(log) for log in client_logs])
         expected = f"negotiated_max_connections:{args.max_connections}"
         if expected not in combined_logs:
             raise RuntimeError(f"missing server negotiation log: {expected}")
-        expected = f"max_forward_paths:{args.max_connections}"
-        if expected not in combined_logs:
-            raise RuntimeError(f"missing client negotiation log: {expected}")
+        expected_min = min(args.min_connections, args.max_connections)
+        expected = (
+            f"max_forward_paths={args.max_connections}, "
+            f"min_forward_paths={expected_min}"
+        )
+        for log in client_logs:
+            if expected not in _read_text(log):
+                raise RuntimeError(f"missing client negotiation log in {log.name}: {expected}")
+        if args.max_connections and "transport bind successful" not in combined_logs:
+            raise RuntimeError("no forwarding path was bound")
 
         print("transport smoke passed")
+        print(f"  transport={args.transport}, tls={tls}, payload_bytes={transferred}")
         print(f"  tcp_port={tcp_port}")
         print(f"  web_port={web_port}")
         if args.keep_temp or args.temp_dir is not None:
             print(f"  temp_dir={temp_root}")
-    finally:
-        _stop_process(server)
-        if not args.keep_temp and args.temp_dir is None:
-            shutil.rmtree(temp_root, ignore_errors=True)
 
 
 def main() -> int:
@@ -262,9 +376,13 @@ def main() -> int:
     parser.add_argument("--tcp-port", type=int, help="TCP listen port. Defaults to a free port.")
     parser.add_argument("--web-port", type=int, help="Web listen port. Defaults to a free port.")
     parser.add_argument("--max-connections", type=int, default=4)
+    parser.add_argument("--min-connections", type=int, default=2)
+    parser.add_argument("--transport", choices=["tcp", "kcp", "ws", "quic"], default="tcp")
+    parser.add_argument("--tls", action="store_true", help="Enable TLS; always enabled for QUIC.")
     parser.add_argument("--idle-timeout-secs", type=int, default=2)
     parser.add_argument("--startup-timeout", type=float, default=15)
-    parser.add_argument("--client-run-secs", type=float, default=6)
+    parser.add_argument("--client-run-secs", type=float, default=13,
+        help="Idle wait before the final exchange; defaults to 13s to cover both cleanup loops.")
     parser.add_argument("--username", default="smoke_user")
     parser.add_argument("--password", default="smokepass1")
     parser.add_argument("--temp-dir", help="Use an explicit temp directory.")

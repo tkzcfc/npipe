@@ -80,6 +80,50 @@ struct CommonArgs {
     pub log_dir: String,
 }
 
+#[cfg(any(windows, test))]
+impl CommonArgs {
+    fn service_arguments(&self) -> Vec<std::ffi::OsString> {
+        use std::ffi::OsString;
+        let mut args = vec![
+            OsString::from("run-service"),
+            format!("--backtrace={}", self.backtrace).into(),
+            format!("--server={}", self.server).into(),
+            format!("--username={}", self.username).into(),
+            format!("--password={}", self.password).into(),
+            format!("--log-level={}", self.log_level).into(),
+            format!("--base-log-level={}", self.base_log_level).into(),
+            format!("--log-dir={}", self.log_dir).into(),
+            format!("--ca-cert={}", self.ca_cert).into(),
+            format!("--tls-server-name={}", self.tls_server_name).into(),
+            format!(
+                "--transport-max-connections={}",
+                self.transport_max_connections
+            )
+            .into(),
+            format!(
+                "--transport-min-connections={}",
+                self.transport_min_connections
+            )
+            .into(),
+            format!(
+                "--transport-idle-timeout-secs={}",
+                self.transport_idle_timeout_secs
+            )
+            .into(),
+        ];
+        for (enabled, flag) in [
+            (self.enable_tls, "--enable-tls"),
+            (self.insecure, "--insecure"),
+            (self.quiet, "--quiet"),
+        ] {
+            if enabled {
+                args.push(flag.into());
+            }
+        }
+        args
+    }
+}
+
 /// 优先使用 CI 中设置的 BIN_VERSION（git tag），否则回退到 Cargo.toml 版本
 const VERSION: &str = match option_env!("BIN_VERSION") {
     Some(v) => v,
@@ -129,6 +173,63 @@ enum Commands {
 
 // 全局日志记录器
 static LOGGER: OnceCell<LoggerHandle> = OnceCell::new();
+
+#[cfg(test)]
+mod argument_tests {
+    use super::*;
+
+    #[test]
+    fn service_arguments_round_trip_all_runtime_settings() {
+        let options = Opts::try_parse_from([
+            "np_client",
+            "run",
+            "--server=tcp://example.invalid:8000",
+            "--username=svc-user",
+            "--password=token with spaces:colon",
+            "--backtrace=true",
+            "--enable-tls",
+            "--insecure",
+            "--quiet",
+            "--ca-cert=cert path/root.pem",
+            "--tls-server-name=cert.example.invalid",
+            "--transport-max-connections=32",
+            "--transport-min-connections=9",
+            "--transport-idle-timeout-secs=17",
+            "--log-level=debug",
+            "--base-log-level=warn",
+            "--log-dir=service logs",
+        ])
+        .unwrap();
+        let Some(Commands::Run {
+            common_args: original,
+        }) = options.command
+        else {
+            panic!("expected run");
+        };
+        let mut arguments = original.service_arguments();
+        assert_eq!(arguments[0], "run-service");
+        arguments[0] = "run".into();
+        arguments.insert(0, "np_client".into());
+        let Some(Commands::Run {
+            common_args: restored,
+        }) = Opts::try_parse_from(arguments).unwrap().command
+        else {
+            panic!("expected run");
+        };
+        assert_eq!(restored.transport_max_connections, 32);
+        assert_eq!(restored.transport_min_connections, 9);
+        assert_eq!(restored.transport_idle_timeout_secs, 17);
+        assert_eq!(restored.server, original.server);
+        assert_eq!(restored.username, original.username);
+        assert_eq!(restored.password, original.password);
+        assert_eq!(restored.ca_cert, original.ca_cert);
+        assert_eq!(restored.tls_server_name, original.tls_server_name);
+        assert_eq!(restored.log_level, original.log_level);
+        assert_eq!(restored.base_log_level, original.base_log_level);
+        assert_eq!(restored.log_dir, original.log_dir);
+        assert!(restored.backtrace && restored.enable_tls && restored.insecure && restored.quiet);
+    }
+}
 
 fn init_logger(common_args: &CommonArgs) -> anyhow::Result<()> {
     if common_args.backtrace {

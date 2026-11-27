@@ -6,6 +6,7 @@ use np_proto::generic;
 use np_proto::message_map::MessageType;
 use np_proto::server_client;
 use np_proto::utils::message_bridge;
+use np_proto::utils::message_bridge::ProxySessionKey;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
@@ -67,14 +68,16 @@ pub struct Player {
     pub traffic_tx: Arc<AtomicU64>,
     /// 通过临时令牌绑定后的转发连接池，键为客户端生成的连接 ID。
     forward_connections: HashMap<u64, PlayerConnection>,
-    /// 代理会话到转发连接的路由表，键为代理 `session_id`，值为连接 ID。
-    forward_session_routes: HashMap<u32, u64>,
+    /// 代理会话到转发连接的路由表，键包含隧道 ID，值为连接 ID。
+    forward_session_routes: HashMap<ProxySessionKey, u64>,
     /// 控制连接登录成功后生成的临时令牌，用于后续转发连接快速绑定；控制连接断开时清理。
     transport_token: String,
     /// 服务端与客户端协商后的最大转发连接数量，0 表示关闭多连接传输模式并保持单连接行为。
     transport_max_connections: u32,
+    transport_min_connections: u32,
     /// 转发连接空闲关闭时间（秒），超过该时间未使用的转发路径可以被关闭。
     transport_idle_timeout_secs: u32,
+    support_transport_close: bool,
     /// 控制连接最后一次收到客户端消息的时间（Unix 时间戳，秒），使用原子操作避免写锁竞争。
     last_recv_time: Arc<AtomicI64>,
 }
@@ -94,7 +97,9 @@ impl Player {
             forward_session_routes: HashMap::new(),
             transport_token: String::new(),
             transport_max_connections: 0,
+            transport_min_connections: 0,
             transport_idle_timeout_secs: 0,
+            support_transport_close: false,
             last_recv_time: Arc::new(AtomicI64::new(0)),
         }))
     }
@@ -189,9 +194,17 @@ impl Player {
             && self.transport_token == token
     }
 
-    pub fn configure_transport(&mut self, max_connections: u32, idle_timeout_secs: u32) -> String {
+    pub fn configure_transport(
+        &mut self,
+        max_connections: u32,
+        min_connections: u32,
+        idle_timeout_secs: u32,
+        support_transport_close: bool,
+    ) -> String {
         self.transport_max_connections = max_connections;
+        self.transport_min_connections = min_connections.min(max_connections);
         self.transport_idle_timeout_secs = idle_timeout_secs;
+        self.support_transport_close = support_transport_close;
         self.forward_connections.clear();
         self.forward_session_routes.clear();
 
@@ -258,14 +271,40 @@ impl Player {
         Ok(())
     }
 
-    pub fn remove_forward_connection(&mut self, connection_id: u64) {
-        if self.forward_connections.remove(&connection_id).is_some() {
+    pub fn remove_forward_connection(&mut self, connection_id: u64, session_id: u32) {
+        // 重登后客户端的连接 ID 会从 1 重启；旧连接的迟到 EOF 不能关闭新池中的同名路径。
+        if self
+            .forward_connections
+            .get(&connection_id)
+            .is_some_and(|connection| connection.session_id == session_id)
+        {
+            self.close_forward_connection(connection_id, true);
+        }
+    }
+
+    pub fn peer_closed_forward_connection(&mut self, connection_id: u64) {
+        if self.support_transport_close {
+            self.close_forward_connection(connection_id, false);
+        }
+    }
+
+    fn close_forward_connection(&mut self, connection_id: u64, notify_peer: bool) {
+        if let Some(connection) = self.forward_connections.remove(&connection_id) {
             info!(
                 "forward transport disconnected, player_id:{}, connection_id:{}, remaining_connections:{}",
                 self.player_id,
                 connection_id,
                 self.forward_connections.len()
             );
+            if notify_peer && self.support_transport_close {
+                let _ = self.send_push(&MessageType::GenericTransportClosedNtf(
+                    generic::TransportClosedNtf {
+                        connection_id,
+                        reason: "server closed forward path".into(),
+                    },
+                ));
+            }
+            let _ = connection.tx.send(WriterMessage::Close);
         }
         self.forward_session_routes
             .retain(|_, route_connection_id| *route_connection_id != connection_id);
@@ -286,25 +325,19 @@ impl Player {
                         >= idle_timeout_secs
             })
             .map(|(connection_id, _)| *connection_id)
+            .take(
+                self.forward_connections
+                    .len()
+                    .saturating_sub(self.transport_min_connections as usize),
+            )
             .collect::<Vec<_>>();
 
         for connection_id in connection_ids {
-            if let Some(connection) = self.forward_connections.remove(&connection_id) {
-                self.forward_session_routes
-                    .retain(|_, route_connection_id| *route_connection_id != connection_id);
-                info!(
-                    "close idle forward transport, player_id:{}, connection_id:{}, idle_secs:{}, active_sessions:{}",
-                    self.player_id,
-                    connection_id,
-                    now.saturating_sub(connection.last_active_at.load(Ordering::Relaxed)),
-                    connection.active_sessions
-                );
-                let _ = connection.tx.send(WriterMessage::Close);
-            }
+            self.close_forward_connection(connection_id, true);
         }
     }
 
-    pub fn bind_forward_session(&mut self, session_id: u32, connection_id: u64) {
+    pub fn bind_forward_session(&mut self, session_id: ProxySessionKey, connection_id: u64) {
         if !self.forward_connections.contains_key(&connection_id) {
             debug!(
                 "ignore forward session bind, player_id:{}, session_id:{}, missing_connection_id:{}",
@@ -348,7 +381,7 @@ impl Player {
         }
     }
 
-    pub fn unbind_forward_session(&mut self, session_id: u32) {
+    pub fn unbind_forward_session(&mut self, session_id: ProxySessionKey) {
         if let Some(connection_id) = self.forward_session_routes.remove(&session_id) {
             if let Some(connection) = self.forward_connections.get_mut(&connection_id) {
                 connection.active_sessions = connection.active_sessions.saturating_sub(1);
@@ -368,7 +401,7 @@ impl Player {
     }
 
     /// 会话已经绑定到这条转发连接时，只刷新活跃时间。
-    pub fn touch_forward_session(&self, session_id: u32, connection_id: u64) -> bool {
+    pub fn touch_forward_session(&self, session_id: ProxySessionKey, connection_id: u64) -> bool {
         if self.forward_session_routes.get(&session_id).copied() != Some(connection_id) {
             return false;
         }
@@ -389,7 +422,7 @@ impl Player {
             return ProxySendPrep::NeedsWrite;
         }
 
-        let Some(session_id) = message_bridge::pb_proxy_session_id(message) else {
+        let Some(session_id) = message_bridge::pb_proxy_session_key(message) else {
             return self.ready_control_sender();
         };
 
@@ -414,7 +447,7 @@ impl Player {
         &mut self,
         message: &MessageType,
     ) -> Option<UnboundedSender<WriterMessage>> {
-        let Some(session_id) = message_bridge::pb_proxy_session_id(message) else {
+        let Some(session_id) = message_bridge::pb_proxy_session_key(message) else {
             return self.tx.clone();
         };
 
@@ -527,7 +560,9 @@ impl Player {
         self.connection_protocol.clear();
         self.transport_token.clear();
         self.transport_max_connections = 0;
+        self.transport_min_connections = 0;
         self.transport_idle_timeout_secs = 0;
+        self.support_transport_close = false;
         self.last_recv_time.store(0, Ordering::Relaxed);
     }
 
@@ -630,7 +665,9 @@ mod tests {
             forward_session_routes: HashMap::new(),
             transport_token: String::new(),
             transport_max_connections: max_connections,
+            transport_min_connections: 0,
             transport_idle_timeout_secs: idle_timeout_secs,
+            support_transport_close: false,
             last_recv_time: Arc::new(AtomicI64::new(Utc::now().timestamp())),
         }
     }
@@ -647,11 +684,12 @@ mod tests {
     fn configure_transport_keeps_legacy_mode_when_max_is_zero() {
         let mut player = online_player(0, 0);
 
-        let token = player.configure_transport(0, 60);
+        let token = player.configure_transport(0, 4, 60, false);
 
         assert!(token.is_empty());
         assert!(player.transport_token.is_empty());
         assert_eq!(player.transport_max_connections, 0);
+        assert_eq!(player.transport_min_connections, 0);
         assert!(!player.is_valid_transport_token("any-token"));
     }
 
@@ -659,11 +697,12 @@ mod tests {
     fn configure_transport_generates_valid_token_for_online_player() {
         let mut player = online_player(0, 0);
 
-        let token = player.configure_transport(2, 60);
+        let token = player.configure_transport(2, 4, 60, false);
 
         assert!(!token.is_empty());
         assert_eq!(player.transport_token, token);
         assert_eq!(player.transport_max_connections, 2);
+        assert_eq!(player.transport_min_connections, 2);
         assert!(player.is_valid_transport_token(&token));
     }
 
@@ -683,15 +722,58 @@ mod tests {
     }
 
     #[test]
+    fn idle_retirement_notifies_only_capable_control_peers_without_echoes() {
+        for supported in [false, true] {
+            let mut player = online_player(4, 1);
+            let (control, mut notifications) = unbounded_channel();
+            player.tx = Some(control);
+            player.support_transport_close = supported;
+            player.transport_min_connections = 1;
+            add_forward_connection(&mut player, 1);
+            add_forward_connection(&mut player, 2);
+            player.close_idle_forward_connections(Utc::now().timestamp() + 10);
+            assert_eq!(player.forward_connections.len(), 1);
+            if supported {
+                let WriterMessage::Send(frame, _) = notifications.try_recv().unwrap() else {
+                    panic!("expected close frame");
+                };
+                let id = u32::from_be_bytes(frame[9..13].try_into().unwrap());
+                assert!(matches!(
+                    np_proto::message_map::decode_message(id, &frame[13..]).unwrap(),
+                    MessageType::GenericTransportClosedNtf(_)
+                ));
+                let remaining = *player.forward_connections.keys().next().unwrap();
+                player.peer_closed_forward_connection(remaining);
+                assert!(player.forward_connections.is_empty());
+            }
+            assert!(notifications.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn old_connection_eof_cannot_close_a_new_logins_path_with_the_same_id() {
+        let mut player = online_player(2, 60);
+        add_forward_connection(&mut player, 1);
+        player.remove_forward_connection(1, 99);
+        assert!(player.forward_connections.contains_key(&1));
+        player.remove_forward_connection(1, 101);
+        assert!(player.forward_connections.is_empty());
+    }
+
+    #[test]
     fn forward_session_route_moves_between_connections() {
         let mut player = online_player(2, 60);
         add_forward_connection(&mut player, 1);
         add_forward_connection(&mut player, 2);
 
-        player.bind_forward_session(55, 1);
-        player.bind_forward_session(55, 2);
+        let key = ProxySessionKey {
+            tunnel_id: 1,
+            session_id: 55,
+        };
+        player.bind_forward_session(key, 1);
+        player.bind_forward_session(key, 2);
 
-        assert_eq!(player.forward_session_routes.get(&55), Some(&2));
+        assert_eq!(player.forward_session_routes.get(&key), Some(&2));
         assert_eq!(
             player.forward_connections.get(&1).unwrap().active_sessions,
             0
@@ -701,9 +783,9 @@ mod tests {
             1
         );
 
-        player.unbind_forward_session(55);
+        player.unbind_forward_session(key);
 
-        assert!(!player.forward_session_routes.contains_key(&55));
+        assert!(!player.forward_session_routes.contains_key(&key));
         assert_eq!(
             player.forward_connections.get(&2).unwrap().active_sessions,
             0
@@ -715,11 +797,15 @@ mod tests {
         let mut player = online_player(2, 60);
         add_forward_connection(&mut player, 1);
 
-        player.bind_forward_session(55, 1);
-        player.remove_forward_connection(1);
+        let key = ProxySessionKey {
+            tunnel_id: 1,
+            session_id: 55,
+        };
+        player.bind_forward_session(key, 1);
+        player.remove_forward_connection(1, 101);
 
         assert!(!player.forward_connections.contains_key(&1));
-        assert!(!player.forward_session_routes.contains_key(&55));
+        assert!(!player.forward_session_routes.contains_key(&key));
     }
 
     #[test]
@@ -768,8 +854,47 @@ mod tests {
         add_forward_connection(&mut player, 1);
         add_forward_connection(&mut player, 2);
 
-        player.bind_forward_session(55, 1);
+        player.bind_forward_session(
+            ProxySessionKey {
+                tunnel_id: 1,
+                session_id: 55,
+            },
+            1,
+        );
 
         assert_eq!(player.select_least_loaded_forward_connection_id(), Some(2));
+    }
+
+    #[test]
+    fn identical_session_ids_in_different_tunnels_remain_independent() {
+        let mut player = online_player(2, 1);
+        add_forward_connection(&mut player, 1);
+        add_forward_connection(&mut player, 2);
+        let a = ProxySessionKey {
+            tunnel_id: 1,
+            session_id: 1,
+        };
+        let b = ProxySessionKey {
+            tunnel_id: 2,
+            session_id: 1,
+        };
+        player.bind_forward_session(a, 1);
+        player.bind_forward_session(b, 2);
+        player.unbind_forward_session(a);
+        assert_eq!(player.forward_session_routes.get(&b), Some(&2));
+        assert_eq!(player.forward_connections[&2].active_sessions, 1);
+    }
+
+    #[test]
+    fn server_idle_cleanup_keeps_negotiated_minimum() {
+        let mut player = online_player(4, 1);
+        player.transport_min_connections = 2;
+        for id in 1..=4 {
+            add_forward_connection(&mut player, id);
+        }
+        player.close_idle_forward_connections(Utc::now().timestamp() + 10);
+        assert_eq!(player.forward_connections.len(), 2);
+        player.close_idle_forward_connections(Utc::now().timestamp() + 20);
+        assert_eq!(player.forward_connections.len(), 2);
     }
 }
