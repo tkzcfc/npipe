@@ -2,6 +2,7 @@ use crate::net::session_delegate::SessionDelegate;
 use crate::net::WriterMessage;
 use bytes::Bytes;
 use log::error;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -103,6 +104,24 @@ async fn poll_read(
     }
 }
 
+async fn send_datagram(
+    socket: &UdpSocket,
+    data: &[u8],
+    target_addr: SocketAddr,
+) -> io::Result<usize> {
+    match socket.peer_addr() {
+        Ok(peer_addr) if peer_addr == target_addr => socket.send(data).await,
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "target address does not match connected UDP peer",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotConnected => {
+            socket.send_to(data, target_addr).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
 async fn poll_write(
     addr: SocketAddr,
     mut delegate_receiver: UnboundedReceiver<WriterMessage>,
@@ -117,34 +136,60 @@ async fn poll_write(
                 break;
             }
             WriterMessage::Send(data, _flush) => {
-                if data.is_empty() {
-                    continue;
-                }
                 last_active.touch();
-                if let Err(error) = socket.send_to(&data, &addr).await {
-                    error!("[{addr}] Error when udp socket send_to {:?}", error);
-                    break;
-                }
-            }
-            WriterMessage::SendTo(data, target_addr) => {
-                if data.is_empty() {
-                    continue;
-                }
-                last_active.touch();
-                if let Err(error) = socket.send_to(&data, &target_addr).await {
-                    error!("[{addr}] Error when udp socket send_to {:?}", error);
-                    break;
-                }
-            }
-            WriterMessage::SendAndThen(data, callback) => {
-                if !data.is_empty() {
-                    last_active.touch();
-                    if let Err(error) = socket.send_to(&data, &addr).await {
+                match send_datagram(&socket, &data, addr).await {
+                    Ok(sent) if sent == data.len() => {}
+                    Ok(sent) => {
+                        error!("[{addr}] UDP send_to sent {sent} of {} bytes", data.len());
+                        break;
+                    }
+                    Err(error) => {
                         error!("[{addr}] Error when udp socket send_to {:?}", error);
                         break;
                     }
                 }
-                callback().await;
+            }
+            WriterMessage::SendTo(data, target_addr) => {
+                last_active.touch();
+                match send_datagram(&socket, &data, target_addr).await {
+                    Ok(sent) if sent == data.len() => {}
+                    Ok(sent) => {
+                        error!("[{addr}] UDP send_to sent {sent} of {} bytes", data.len());
+                        break;
+                    }
+                    Err(error) => {
+                        error!("[{addr}] Error when udp socket send_to {:?}", error);
+                        break;
+                    }
+                }
+            }
+            WriterMessage::SendAndThen(data, callback) => {
+                last_active.touch();
+                match send_datagram(&socket, &data, addr).await {
+                    Ok(sent) if sent == data.len() => callback().await,
+                    Ok(sent) => {
+                        error!("[{addr}] UDP send_to sent {sent} of {} bytes", data.len());
+                        break;
+                    }
+                    Err(error) => {
+                        error!("[{addr}] Error when udp socket send_to {:?}", error);
+                        break;
+                    }
+                }
+            }
+            WriterMessage::SendToAndThen(data, target_addr, callback) => {
+                last_active.touch();
+                match send_datagram(&socket, &data, target_addr).await {
+                    Ok(sent) if sent == data.len() => callback().await,
+                    Ok(sent) => {
+                        error!("[{addr}] UDP send_to sent {sent} of {} bytes", data.len());
+                        break;
+                    }
+                    Err(error) => {
+                        error!("[{addr}] Error when udp socket send_to {:?}", error);
+                        break;
+                    }
+                }
             }
             WriterMessage::Flush => {}
         }
@@ -180,6 +225,9 @@ pub async fn run(
         .await
     {
         error!("on_session_start error:{err}");
+        if let Err(close_err) = delegate.on_session_close().await {
+            error!("[{addr}] on_session_close after start error:{close_err}");
+        }
         return;
     }
 
@@ -203,5 +251,180 @@ pub async fn run(
 
     if let Err(err) = delegate.on_session_close().await {
         error!("[{addr}] on_session_close error:{err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_uses_connected_udp_peer() {
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target = receiver.local_addr().unwrap();
+        sender.connect(target).await.unwrap();
+        let (writer, writer_rx) = unbounded_channel();
+        let task = tokio::spawn(poll_write(target, writer_rx, sender, LastActiveTime::new()));
+
+        writer
+            .send(WriterMessage::Send(
+                Bytes::from_static(b"connected send"),
+                true,
+            ))
+            .unwrap();
+        let mut payload = [0u8; 32];
+        let (received_len, _) =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut payload))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&payload[..received_len], b"connected send");
+
+        writer.send(WriterMessage::Close).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_and_then_uses_connected_udp_peer() {
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target = receiver.local_addr().unwrap();
+        sender.connect(target).await.unwrap();
+        let (writer, writer_rx) = unbounded_channel();
+        let (callback_tx, mut callback_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(poll_write(target, writer_rx, sender, LastActiveTime::new()));
+        let callback: crate::net::SendMessageFuncType = Box::new(move || {
+            let callback_tx = callback_tx.clone();
+            Box::pin(async move {
+                let _ = callback_tx.send(());
+            })
+        });
+
+        writer
+            .send(WriterMessage::SendAndThen(
+                Bytes::from_static(b"connected callback send"),
+                callback,
+            ))
+            .unwrap();
+        let mut payload = [0u8; 32];
+        let (received_len, _) =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut payload))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&payload[..received_len], b"connected callback send");
+        tokio::time::timeout(Duration::from_secs(1), callback_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        writer.send(WriterMessage::Close).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_to_sends_to_requested_target_on_unconnected_socket() {
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target = receiver.local_addr().unwrap();
+        let (writer, writer_rx) = unbounded_channel();
+        let task = tokio::spawn(poll_write(target, writer_rx, sender, LastActiveTime::new()));
+
+        writer
+            .send(WriterMessage::SendTo(
+                Bytes::from_static(b"unconnected sendto"),
+                target,
+            ))
+            .unwrap();
+        let mut payload = [0u8; 32];
+        let (received_len, _) =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut payload))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&payload[..received_len], b"unconnected sendto");
+
+        writer.send(WriterMessage::Close).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn send_to_and_then_rejects_different_connected_peer_without_callback() {
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let other_receiver = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target = receiver.local_addr().unwrap();
+        sender.connect(target).await.unwrap();
+        let (writer, writer_rx) = unbounded_channel();
+        let (callback_tx, mut callback_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(poll_write(target, writer_rx, sender, LastActiveTime::new()));
+        let callback: crate::net::SendMessageFuncType = Box::new(move || {
+            let callback_tx = callback_tx.clone();
+            Box::pin(async move {
+                let _ = callback_tx.send(());
+            })
+        });
+
+        writer
+            .send(WriterMessage::SendToAndThen(
+                Bytes::from_static(b"must not be sent"),
+                other_receiver.local_addr().unwrap(),
+                callback,
+            ))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(callback_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn send_to_callback_runs_after_empty_datagram_is_sent() {
+        let receiver = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let sender = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let target = receiver.local_addr().unwrap();
+        let (writer, writer_rx) = unbounded_channel();
+        let (callback_tx, mut callback_rx) = mpsc::unbounded_channel();
+        let task = tokio::spawn(poll_write(target, writer_rx, sender, LastActiveTime::new()));
+
+        let callback: crate::net::SendMessageFuncType = Box::new(move || {
+            let callback_tx = callback_tx.clone();
+            Box::pin(async move {
+                let _ = callback_tx.send(());
+            })
+        });
+        writer
+            .send(WriterMessage::SendToAndThen(Bytes::new(), target, callback))
+            .unwrap();
+
+        let mut payload = [0u8; 1];
+        let (received_len, source) =
+            tokio::time::timeout(Duration::from_secs(1), receiver.recv_from(&mut payload))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(received_len, 0);
+        assert_ne!(source.port(), 0);
+        tokio::time::timeout(Duration::from_secs(1), callback_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        writer.send(WriterMessage::Close).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
     }
 }

@@ -12,26 +12,32 @@ use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, EntityTrait};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 pub struct TunnelManager {
     pub tunnels: RwLock<Vec<tunnel::Model>>,
+    // Serialize database, cache, runtime and notification changes as one operation.
+    mutation_lock: Mutex<()>,
 }
 
 impl TunnelManager {
     pub fn new() -> Self {
         Self {
             tunnels: RwLock::new(Vec::new()),
+            mutation_lock: Mutex::new(()),
         }
     }
 
     pub async fn load_all_tunnel(&self) -> anyhow::Result<()> {
-        *self.tunnels.write().await = Tunnel::find().all(GLOBAL_DB_POOL.get().unwrap()).await?;
+        let _mutation = self.mutation_lock.lock().await;
+        let tunnels = Tunnel::find().all(GLOBAL_DB_POOL.get().unwrap()).await?;
+        *self.tunnels.write().await = tunnels;
         Ok(())
     }
 
     /// 增加通道
     pub async fn add_tunnel(&self, mut tunnel: tunnel::Model) -> anyhow::Result<u32> {
+        let _mutation = self.mutation_lock.lock().await;
         self.tunnel_detection(&tunnel).await?;
 
         let new_tunnel = tunnel::ActiveModel {
@@ -53,20 +59,20 @@ impl TunnelManager {
         let new_tunnel = new_tunnel.insert(GLOBAL_DB_POOL.get().unwrap()).await?;
         tunnel.id = new_tunnel.id;
 
+        let tunnel_id = tunnel.id;
+        self.tunnels.write().await.push(tunnel.clone());
+        GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
+
         Self::broadcast_tunnel_info(tunnel.sender, &tunnel, false).await;
         if tunnel.sender != tunnel.receiver {
             Self::broadcast_tunnel_info(tunnel.receiver, &tunnel, false).await;
         }
-        let tunnel_id = tunnel.id;
-        self.tunnels.write().await.push(tunnel);
-
-        GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
-
         Ok(tunnel_id)
     }
 
     /// 删除通道
     pub async fn delete_tunnel(&self, tunnel_id: u32) -> anyhow::Result<()> {
+        let _mutation = self.mutation_lock.lock().await;
         let rows_affected = Tunnel::delete_by_id(tunnel_id)
             .exec(GLOBAL_DB_POOL.get().unwrap())
             .await?
@@ -78,23 +84,21 @@ impl TunnelManager {
             rows_affected
         );
 
-        // 一次读锁找 index，立即 drop，再写锁 remove
-        let position = {
-            self.tunnels
-                .read()
-                .await
+        let removed = {
+            let mut tunnels = self.tunnels.write().await;
+            tunnels
                 .iter()
                 .position(|it| it.id == tunnel_id)
-        }; // ← 读锁 drop
-        if let Some(index) = position {
-            let tunnel = self.tunnels.write().await.remove(index);
+                .map(|index| tunnels.remove(index))
+        };
+        if let Some(tunnel) = removed {
             GLOBAL_MANAGER.proxy_manager.clear_inlet_status(tunnel_id);
+            Self::clear_forward_sessions(&tunnel).await;
+            GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
             Self::broadcast_tunnel_info(tunnel.sender, &tunnel, true).await;
             if tunnel.sender != tunnel.receiver {
                 Self::broadcast_tunnel_info(tunnel.receiver, &tunnel, true).await;
             }
-
-            GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
         }
         Ok(())
     }
@@ -105,21 +109,16 @@ impl TunnelManager {
         mut tunnel: tunnel::Model,
         preserve_password: bool,
     ) -> anyhow::Result<()> {
+        let _mutation = self.mutation_lock.lock().await;
         self.tunnel_detection(&tunnel).await?;
 
-        // 一次读锁找 position 和旧值，立即 drop
         let found = {
             let guard = self.tunnels.read().await;
-            guard.iter().enumerate().find_map(|(i, t)| {
-                if t.id == tunnel.id {
-                    Some((i, t.sender, t.receiver))
-                } else {
-                    None
-                }
-            })
-        }; // ← 读锁在此 drop
+            guard.iter().find(|t| t.id == tunnel.id).cloned()
+        };
 
-        if let Some((index, old_sender, old_receiver)) = found {
+        if let Some(old_tunnel) = found {
+            let (old_sender, old_receiver) = (old_tunnel.sender, old_tunnel.receiver);
             let db_tunnel = Tunnel::find_by_id(tunnel.id)
                 .one(GLOBAL_DB_POOL.get().unwrap())
                 .await?;
@@ -145,8 +144,18 @@ impl TunnelManager {
             db_tunnel.encryption_method = Set(tunnel.encryption_method.to_owned());
             db_tunnel.update(GLOBAL_DB_POOL.get().unwrap()).await?;
 
+            {
+                let mut tunnels = self.tunnels.write().await;
+                let current = tunnels
+                    .iter_mut()
+                    .find(|t| t.id == tunnel.id)
+                    .ok_or_else(|| anyhow!("Unable to find tunnel_id: {}", tunnel.id))?;
+                *current = tunnel.clone();
+            }
             // 配置已变化，旧的监听状态作废，等待新的上报
             GLOBAL_MANAGER.proxy_manager.clear_inlet_status(tunnel.id);
+            Self::clear_forward_sessions(&old_tunnel).await;
+            GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
 
             if old_sender != tunnel.sender {
                 Self::broadcast_tunnel_info(old_sender, &tunnel, true).await;
@@ -159,8 +168,6 @@ impl TunnelManager {
                 Self::broadcast_tunnel_info(tunnel.receiver, &tunnel, false).await;
             }
 
-            self.tunnels.write().await[index] = tunnel;
-            GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
             return Ok(());
         }
         Err(anyhow!(format!("Unable to find tunnel_id: {}", tunnel.id)))
@@ -168,18 +175,13 @@ impl TunnelManager {
 
     /// 更新通道启用状态
     pub async fn update_tunnel_status(&self, tunnel_id: u32, enabled: u8) -> anyhow::Result<()> {
+        let _mutation = self.mutation_lock.lock().await;
         let found = {
             let guard = self.tunnels.read().await;
-            guard.iter().enumerate().find_map(|(i, t)| {
-                if t.id == tunnel_id {
-                    Some((i, t.clone()))
-                } else {
-                    None
-                }
-            })
+            guard.iter().find(|t| t.id == tunnel_id).cloned()
         };
 
-        if let Some((index, mut tunnel)) = found {
+        if let Some(mut tunnel) = found {
             let db_tunnel = Tunnel::find_by_id(tunnel_id)
                 .one(GLOBAL_DB_POOL.get().unwrap())
                 .await?;
@@ -193,23 +195,42 @@ impl TunnelManager {
             }
 
             tunnel.enabled = enabled;
-            GLOBAL_MANAGER.proxy_manager.clear_inlet_status(tunnel_id);
 
             let mut db_tunnel: tunnel::ActiveModel = db_tunnel.unwrap().into();
             db_tunnel.enabled = Set(enabled);
             db_tunnel.update(GLOBAL_DB_POOL.get().unwrap()).await?;
+
+            {
+                let mut tunnels = self.tunnels.write().await;
+                let current = tunnels
+                    .iter_mut()
+                    .find(|t| t.id == tunnel_id)
+                    .ok_or_else(|| anyhow!("Unable to find tunnel_id: {}", tunnel_id))?;
+                *current = tunnel.clone();
+            }
+            GLOBAL_MANAGER.proxy_manager.clear_inlet_status(tunnel_id);
+            if enabled != 1 {
+                Self::clear_forward_sessions(&tunnel).await;
+            }
+            GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
 
             Self::broadcast_tunnel_info(tunnel.sender, &tunnel, false).await;
             if tunnel.sender != tunnel.receiver {
                 Self::broadcast_tunnel_info(tunnel.receiver, &tunnel, false).await;
             }
 
-            self.tunnels.write().await[index] = tunnel;
-            GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
             return Ok(());
         }
 
         Err(anyhow!(format!("Unable to find tunnel_id: {}", tunnel_id)))
+    }
+
+    async fn clear_forward_sessions(tunnel: &tunnel::Model) {
+        for player_id in [tunnel.sender, tunnel.receiver] {
+            if let Some(player) = GLOBAL_MANAGER.player_manager.get_player(player_id) {
+                player.write().await.clear_tunnel_sessions(tunnel.id);
+            }
+        }
     }
 
     /// 广播通道修改通知
@@ -368,8 +389,8 @@ impl TunnelManager {
 impl tunnel::Model {
     pub fn outlet_description(&self) -> String {
         format!(
-            "id:{}-sender:{}-enabled:{}",
-            self.id, self.sender, self.enabled
+            "id:{}-sender:{}-receiver:{}-enabled:{}",
+            self.id, self.sender, self.receiver, self.enabled
         )
     }
 

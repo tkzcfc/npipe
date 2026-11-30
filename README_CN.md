@@ -93,11 +93,14 @@ cargo build --release --no-default-features --features tcp
     "web_tls_key": "./web-key.pem",
     "web_tls_auto_self_signed": false,
     "web_cookie_secure": false,
+    "web_trusted_proxies": [],
     "web_username": "admin",
     "web_password": "admin@1234",
     "transport_max_connections_per_player": 16,
     "transport_idle_timeout_secs": 60,
     "max_inflight_connections": 4096,
+    "authentication_timeout_secs": 15,
+    "frame_timeout_secs": 30,
     "quiet": false,
     "log_dir": "logs"
 }
@@ -119,11 +122,14 @@ cargo build --release --no-default-features --features tcp
 | `web_tls_key`             | Web 管理后台 HTTPS 私钥文件路径                                      | `./web-key.pem`                                                     |
 | `web_tls_auto_self_signed`| Web 管理后台 HTTPS 证书为空时，是否自动生成临时自签名证书            | `true` / `false`                                                    |
 | `web_cookie_secure`       | 是否强制 Web 管理后台 Session Cookie 使用 Secure；外部 Nginx/HTTPS 反代时建议设为 `true` | `true` / `false`                                                    |
+| `web_trusted_proxies`     | 允许提供登录客户端 IP 头的代理 IP 精确白名单；默认不信任任何代理 | `[]` / `["127.0.0.1", "::1"]` |
 | `web_username`            | Web 管理员账号（留空则禁用 Web 管理）                                | `admin`                                                             |
 | `web_password`            | Web 管理员密码（留空则禁用 Web 管理）                                | `admin@1234`                                                        |
 | `transport_max_connections_per_player` | 每个用户允许的最大转发连接/流数量，`0` 表示保持单连接模式 | `0` / `4` / `8`                                                     |
 | `transport_idle_timeout_secs` | 转发连接/流空闲关闭时间（秒），`0` 表示不因空闲主动关闭              | `60`                                                                |
 | `max_inflight_connections`    | 监听端同时在途连接上限（TCP/KCP/WS/QUIC/UDP 会话合计），满则拒绝新连接；省略时默认 `4096` | `4096`                                                              |
+| `authentication_timeout_secs` | 从会话开始到完成登录或转发绑定的期限；默认 `15`，最小 `1` 秒 | `15` |
+| `frame_timeout_secs`     | 每个 npipe 半包的组包期限；默认 `30`，最小 `1` 秒，收到后续字节不会刷新 | `30` |
 | `illegal_traffic_forward` | 非 npipe 流量转发地址，可对接 Nginx 等（留空则丢弃）                 | `127.0.0.1:80`                                                      |
 | `illegal_traffic_forward_rules` | 非法流量转发规则数组，支持按流量类型匹配转发（见下方详细说明） | 见示例                                                               |
 | `quiet`                   | 安静模式，不输出日志                                                 | `true` / `false`                                                    |
@@ -138,6 +144,7 @@ cargo build --release --no-default-features --features tcp
 - **Web 管理 HTTPS**：`web_enable_tls` 只控制 Web 管理后台是否直接启用 HTTPS，和隧道服务的 `enable_tls` 相互独立；启用时必须配置 `web_tls_cert` 和 `web_tls_key`。
 - **临时自签名证书**：如果 `web_enable_tls` 为 `true` 且未配置 `web_tls_cert` / `web_tls_key`，可将 `web_tls_auto_self_signed` 设为 `true` 自动生成临时自签名证书；浏览器会提示证书不受信任，仅建议临时测试使用。
 - **HTTPS 反向代理**：如果浏览器通过 Nginx 等 HTTPS 代理访问后台，而 `np_server` 到代理之间是 HTTP，请将 `web_cookie_secure` 设为 `true`，让后台 Session Cookie 只通过 HTTPS 发送。
+- **登录客户端 IP**：限速和登录历史默认使用实际连接 IP，仅当直连代理位于 `web_trusted_proxies` 中时才接受转发 IP 头。只添加自己控制的代理，并让代理覆盖 `Forwarded` 和 `X-Forwarded-For`，不能原样透传客户端提供的值；限速键不包含客户端源端口。TLS 与 WebSocket 握手另有各自 15 秒的期限。
 - **Web 管理禁用**：`web_username`、`web_password`、`web_addr` 三者任意一项为空，Web 管理后台将自动关闭。
 
 #### 非法流量转发规则 (`illegal_traffic_forward_rules`)

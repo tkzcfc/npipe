@@ -53,6 +53,9 @@ pub async fn run<S>(
         .await
     {
         error!("[{addr}] on_session_start error:{err}");
+        if let Err(close_err) = delegate.on_session_close().await {
+            error!("[{addr}] on_session_close after start error:{close_err}");
+        }
         return;
     }
 
@@ -109,7 +112,12 @@ async fn poll_write<S>(
                 }
             }
             WriterMessage::SendTo(..) => {
-                panic!("not support");
+                error!("[{addr}] SendTo is not supported for TCP sessions");
+                break;
+            }
+            WriterMessage::SendToAndThen(..) => {
+                error!("[{addr}] SendToAndThen is not supported for TCP sessions");
+                break;
             }
             WriterMessage::SendAndThen(data, callback) => {
                 if !data.is_empty() {
@@ -265,7 +273,38 @@ where
         if !delegate.is_ready_for_read().await {
             let mut backoff_ms = 1u64;
             loop {
-                tokio::time::sleep(tokio::time::Duration::from_millis(backoff_ms)).await;
+                let deadline = delegate.read_deadline();
+                if let Some(deadline) = deadline {
+                    if deadline <= std::time::Instant::now() {
+                        delegate.on_read_timeout(&mut buffer).await?;
+                        drain_frames(addr, delegate, &mut buffer).await?;
+                        if delegate.read_deadline().is_some() {
+                            return Err(anyhow!("[{addr}] read deadline reached"));
+                        }
+                        backoff_ms = 1;
+                        if delegate.is_ready_for_read().await {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                let backoff = tokio::time::Duration::from_millis(backoff_ms);
+                let wait = deadline
+                    .map(|deadline| {
+                        backoff.min(deadline.saturating_duration_since(std::time::Instant::now()))
+                    })
+                    .unwrap_or(backoff);
+                tokio::time::sleep(wait).await;
+
+                // Check the absolute deadline before readiness so a newly-ready
+                // delegate cannot bypass an expired read deadline.
+                if delegate
+                    .read_deadline()
+                    .is_some_and(|deadline| deadline <= std::time::Instant::now())
+                {
+                    continue;
+                }
                 if delegate.is_ready_for_read().await {
                     break;
                 }
@@ -328,6 +367,7 @@ mod tests {
         /// If true, extract waits (returns None) for non-empty buffer like NeedMore.
         wait_extract: bool,
         consume_all_on_extract: bool,
+        ready_for_read: bool,
     }
 
     #[async_trait]
@@ -372,6 +412,10 @@ mod tests {
             Ok(())
         }
 
+        async fn is_ready_for_read(&self) -> bool {
+            self.ready_for_read
+        }
+
         async fn on_read_timeout(&mut self, buffer: &mut BytesMut) -> anyhow::Result<()> {
             self.events
                 .lock()
@@ -382,6 +426,7 @@ mod tests {
                 self.deadline = None;
                 self.cap = None;
                 self.wait_extract = false;
+                self.ready_for_read = true;
                 return Ok(());
             }
             anyhow::bail!("timeout with no fallback")
@@ -435,6 +480,7 @@ mod tests {
                 consume_on_interrupt: false,
                 wait_extract: true,
                 consume_all_on_extract: true,
+                ready_for_read: true,
             });
 
             let outcome = read_once(&mut reader, &mut delegate, &mut buffer)
@@ -463,6 +509,7 @@ mod tests {
                 consume_on_interrupt: false,
                 wait_extract: true,
                 consume_all_on_extract: true,
+                ready_for_read: true,
             });
 
             let mut pending = Box::pin(read_once(&mut reader, &mut delegate, &mut buffer));
@@ -497,6 +544,7 @@ mod tests {
             consume_on_interrupt: false,
             wait_extract: true,
             consume_all_on_extract: true,
+            ready_for_read: true,
         });
         let start = Instant::now();
         let err = poll_read(addr(), &mut delegate, reader).await.unwrap_err();
@@ -531,6 +579,7 @@ mod tests {
             consume_on_interrupt: true,
             wait_extract: true,
             consume_all_on_extract: true,
+            ready_for_read: true,
         });
         let err = poll_read(addr(), &mut delegate, reader).await.unwrap_err();
         assert!(err.to_string().contains("socket closed"), "{err}");
@@ -554,6 +603,7 @@ mod tests {
             consume_on_interrupt: true,
             wait_extract: true,
             consume_all_on_extract: true,
+            ready_for_read: true,
         });
         client.write_all(&[0u8; 64]).await.unwrap();
         let _ = client.shutdown().await;
@@ -587,10 +637,132 @@ mod tests {
             consume_on_interrupt: false,
             wait_extract: false,
             consume_all_on_extract: true,
+            ready_for_read: true,
         });
         let err = poll_read(addr(), &mut delegate, reader).await.unwrap_err();
         assert!(err.to_string().contains("socket closed"), "{err}");
         assert_eq!(*frames.lock().unwrap(), vec![b"hello".to_vec()]);
         assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_deadline_fires_while_delegate_is_not_ready() {
+        let (mut client, server) = duplex(64);
+        let (reader, _writer) = tokio::io::split(server);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let frames = Arc::new(Mutex::new(Vec::new()));
+        let mut delegate: Box<dyn SessionDelegate> = Box::new(TestDelegate {
+            frames: frames.clone(),
+            events: events.clone(),
+            deadline: Some(Instant::now() + Duration::from_millis(80)),
+            cap: None,
+            consume_on_interrupt: true,
+            wait_extract: false,
+            consume_all_on_extract: true,
+            ready_for_read: false,
+        });
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(140)).await;
+            client.write_all(b"after-timeout").await.unwrap();
+            let _ = client.shutdown().await;
+        });
+
+        let err = poll_read(addr(), &mut delegate, reader).await.unwrap_err();
+        assert!(err.to_string().contains("socket closed"), "{err}");
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.starts_with("timeout:")));
+        assert_eq!(
+            *frames.lock().unwrap(),
+            vec![Vec::new(), b"after-timeout".to_vec()]
+        );
+    }
+
+    struct LifecycleDelegate {
+        started:
+            tokio::sync::mpsc::UnboundedSender<tokio::sync::mpsc::UnboundedSender<WriterMessage>>,
+        closed: Arc<std::sync::atomic::AtomicUsize>,
+        fail_start: bool,
+    }
+
+    #[async_trait]
+    impl SessionDelegate for LifecycleDelegate {
+        async fn on_session_start(
+            &mut self,
+            _session_id: u32,
+            _addr: &SocketAddr,
+            tx: tokio::sync::mpsc::UnboundedSender<WriterMessage>,
+        ) -> anyhow::Result<()> {
+            self.started.send(tx).unwrap();
+            if self.fail_start {
+                anyhow::bail!("partial initialization failed");
+            }
+            Ok(())
+        }
+
+        async fn on_session_close(&mut self) -> anyhow::Result<()> {
+            self.closed.fetch_add(1, Ordering::AcqRel);
+            Ok(())
+        }
+
+        async fn on_recv_frame(&mut self, _frame: Bytes) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn lifecycle_delegate(
+        fail_start: bool,
+    ) -> (
+        Box<dyn SessionDelegate>,
+        tokio::sync::mpsc::UnboundedReceiver<tokio::sync::mpsc::UnboundedSender<WriterMessage>>,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        let (started_tx, started_rx) = tokio::sync::mpsc::unbounded_channel();
+        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        (
+            Box::new(LifecycleDelegate {
+                started: started_tx,
+                closed: closed.clone(),
+                fail_start,
+            }),
+            started_rx,
+            closed,
+        )
+    }
+
+    #[tokio::test]
+    async fn session_start_error_runs_close_hook_for_partial_initialization() {
+        let (_client, server) = duplex(64);
+        let (delegate, mut started, closed) = lifecycle_delegate(true);
+        let (_shutdown, shutdown_rx) = broadcast::channel(1);
+        let task = tokio::spawn(run(7, addr(), delegate, shutdown_rx, server));
+        let _writer = started.recv().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.load(Ordering::Acquire), 1);
+    }
+
+    #[tokio::test]
+    async fn tcp_send_to_closes_session_without_panicking() {
+        let (_client, server) = duplex(64);
+        let (delegate, mut started, closed) = lifecycle_delegate(false);
+        let (_shutdown, shutdown_rx) = broadcast::channel(1);
+        let task = tokio::spawn(run(8, addr(), delegate, shutdown_rx, server));
+        let writer = started.recv().await.unwrap();
+        writer
+            .send(WriterMessage::SendTo(
+                Bytes::from_static(b"invalid"),
+                addr(),
+            ))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(closed.load(Ordering::Acquire), 1);
     }
 }

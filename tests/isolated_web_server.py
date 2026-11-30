@@ -41,7 +41,7 @@ def ensure_binary(path: Path, package: str, build: bool) -> None:
 
 
 class IsolatedServer:
-    def __init__(self, build: bool = False, keep_temp: bool = False):
+    def __init__(self, build: bool = False, keep_temp: bool = False, config_overrides: Optional[dict] = None):
         self.build = build
         self.keep_temp = keep_temp
         self.temp_root: Optional[Path] = None
@@ -52,6 +52,7 @@ class IsolatedServer:
         self.admin_username = "listq_admin"
         self.admin_password = secrets.token_urlsafe(16)
         self.log_path: Optional[Path] = None
+        self.config_overrides = config_overrides or {}
 
     def start(self, timeout: float = 20.0) -> None:
         server_bin = binary_path("np_server")
@@ -85,6 +86,7 @@ class IsolatedServer:
             "quiet": True,
             "log_dir": log_dir.as_posix(),
         }
+        config.update(self.config_overrides)
         config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
         self._log_file = self.log_path.open("w", encoding="utf-8")
         self.process = subprocess.Popen(

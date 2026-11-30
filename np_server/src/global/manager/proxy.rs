@@ -4,12 +4,13 @@ use crate::player::{PlayerId, ProxySendPrep};
 use dashmap::DashMap;
 use log::{debug, error};
 use np_base::proxy::inlet::{Inlet, InletDataEx, InletProxyType};
-use np_base::proxy::outlet::Outlet;
+use np_base::proxy::outlet::{Outlet, OutletPolicy};
 use np_base::proxy::{OutputFuncType, ProxyMessage};
 use np_proto::message_map::{get_message_size, MessageType};
 use np_proto::utils::message_bridge;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 /// 入口（监听端）运行时状态，仅保存在内存中
 #[derive(Clone, Debug)]
@@ -32,6 +33,8 @@ pub struct ProxyManager {
     inlets: Arc<DashMap<u32, Inlet>>,
     /// tunnel_id -> 入口运行时状态
     inlet_status: DashMap<u32, InletRuntimeStatus>,
+    sync_lock: Mutex<()>,
+    shutdown: AtomicBool,
 }
 
 impl ProxyManager {
@@ -40,6 +43,8 @@ impl ProxyManager {
             outlets: Arc::new(DashMap::new()),
             inlets: Arc::new(DashMap::new()),
             inlet_status: DashMap::new(),
+            sync_lock: Mutex::new(()),
+            shutdown: AtomicBool::new(false),
         }
     }
 
@@ -59,6 +64,9 @@ impl ProxyManager {
         error: String,
         listen_addr: String,
     ) {
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         self.inlet_status.insert(
             tunnel_id,
             InletRuntimeStatus {
@@ -69,6 +77,11 @@ impl ProxyManager {
                 updated_at: chrono::Utc::now().timestamp(),
             },
         );
+        // Handle a shutdown racing with the synchronous insertion above.
+        if self.shutdown.load(Ordering::Acquire) {
+            self.inlet_status
+                .remove_if(&tunnel_id, |_, status| status.reporter == reporter);
+        }
     }
 
     pub fn get_inlet_status(&self, tunnel_id: u32) -> Option<InletRuntimeStatus> {
@@ -86,6 +99,10 @@ impl ProxyManager {
         }
     }
     pub async fn sync_tunnels(&self) {
+        let _sync = self.sync_lock.lock().await;
+        if self.shutdown.load(Ordering::Acquire) {
+            return;
+        }
         // ── 收集阶段：持有读锁，全程同步，尽快释放 ───────────────────────────────
         let (outlet_removes, inlet_removes, outlets_to_add, inlets_to_add) = {
             let tunnels = GLOBAL_MANAGER.tunnel_manager.tunnels.read().await;
@@ -101,7 +118,7 @@ impl ProxyManager {
                         id == tunnel.id
                             && tunnel.enabled == 1
                             && tunnel.sender == 0
-                            && &tunnel.outlet_description() == outlet.description()
+                            && &outlet_identity(tunnel) == outlet.description()
                     })
                 })
                 .map(|e| *e.key())
@@ -133,7 +150,24 @@ impl ProxyManager {
                         // 描述变化被删除的出口也要重建（removes 是在删除前计算的）
                         && (!self.outlets.contains_key(&t.id) || outlet_removes.contains(&t.id))
                 })
-                .map(|t| (t.id, t.receiver, t.sender, t.outlet_description()))
+                .filter(|t| {
+                    !matches!(
+                        InletProxyType::from_u32(t.tunnel_type),
+                        InletProxyType::UNKNOWN
+                    )
+                })
+                .map(|t| {
+                    (
+                        t.id,
+                        t.receiver,
+                        t.sender,
+                        t.tunnel_type,
+                        t.endpoint.clone(),
+                        t.is_compressed == 1,
+                        t.encryption_method.clone(),
+                        outlet_identity(t),
+                    )
+                })
                 .collect();
 
             // 需要添加的入口（克隆所需字段）
@@ -190,7 +224,17 @@ impl ProxyManager {
         }
 
         // 添加新出口
-        for (tunnel_id, receiver, sender, outlet_desc) in outlets_to_add {
+        for (
+            tunnel_id,
+            receiver,
+            sender,
+            tunnel_type,
+            endpoint,
+            is_compressed,
+            encryption_method,
+            outlet_desc,
+        ) in outlets_to_add
+        {
             let this_machine = receiver == sender;
             let inlets = self.inlets.clone();
             let player_id = receiver;
@@ -211,8 +255,16 @@ impl ProxyManager {
                 })
             });
             debug!("start outlet({outlet_desc})");
-            self.outlets
-                .insert(tunnel_id, Outlet::new(outlet_output, outlet_desc));
+            let outlet_policy = OutletPolicy::new(
+                InletProxyType::from_u32(tunnel_type),
+                endpoint,
+                is_compressed,
+                encryption_method,
+            );
+            self.outlets.insert(
+                tunnel_id,
+                Outlet::new_with_policy(outlet_output, outlet_desc, outlet_policy),
+            );
         }
 
         // 添加新入口
@@ -282,6 +334,30 @@ impl ProxyManager {
                 }
             }
         }
+    }
+
+    /// Stop all proxy runtimes and permanently prevent a later sync from
+    /// recreating them. The sync mutex serializes this with configuration sync.
+    pub(crate) async fn shutdown(&self) {
+        let _sync = self.sync_lock.lock().await;
+        if self.shutdown.swap(true, Ordering::AcqRel) {
+            return;
+        }
+
+        let outlet_ids: Vec<_> = self.outlets.iter().map(|entry| *entry.key()).collect();
+        for tunnel_id in outlet_ids {
+            if let Some((_, outlet)) = self.outlets.remove(&tunnel_id) {
+                outlet.stop().await;
+            }
+        }
+
+        let inlet_ids: Vec<_> = self.inlets.iter().map(|entry| *entry.key()).collect();
+        for tunnel_id in inlet_ids {
+            if let Some((_, mut inlet)) = self.inlets.remove(&tunnel_id) {
+                inlet.stop().await;
+            }
+        }
+        self.inlet_status.clear();
     }
 
     pub(crate) async fn send_proxy_message(
@@ -396,5 +472,88 @@ async fn send_input_to_outlet(tunnel_id: &u32, proxy_message: ProxyMessage) {
 async fn send_input_to_inlet(tunnel_id: &u32, proxy_message: ProxyMessage) {
     if let Some(inlet) = GLOBAL_MANAGER.proxy_manager.inlets.get(tunnel_id) {
         inlet.input(proxy_message).await;
+    }
+}
+
+fn outlet_identity(tunnel: &crate::orm_entity::tunnel::Model) -> String {
+    format!(
+        "{}-receiver:{}-type:{}-endpoint:{}-compressed:{}-encryption:{}",
+        tunnel.outlet_description(),
+        tunnel.receiver,
+        tunnel.tunnel_type,
+        tunnel.endpoint,
+        tunnel.is_compressed == 1,
+        tunnel.encryption_method,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> crate::orm_entity::tunnel::Model {
+        crate::orm_entity::tunnel::Model {
+            id: 7,
+            source: "127.0.0.1:0".into(),
+            endpoint: "127.0.0.1:80".into(),
+            enabled: 1,
+            sender: 0,
+            receiver: 2,
+            description: String::new(),
+            tunnel_type: 0,
+            password: String::new(),
+            username: String::new(),
+            is_compressed: 0,
+            custom_mapping: String::new(),
+            encryption_method: "None".into(),
+        }
+    }
+
+    #[test]
+    fn outlet_identity_includes_every_policy_and_routing_setting() {
+        let original = model();
+        let identity = outlet_identity(&original);
+
+        let mut updated = original.clone();
+        updated.tunnel_type = 1;
+        assert_ne!(identity, outlet_identity(&updated));
+        updated = original.clone();
+        updated.endpoint = "127.0.0.1:81".into();
+        assert_ne!(identity, outlet_identity(&updated));
+        updated = original.clone();
+        updated.is_compressed = 1;
+        assert_ne!(identity, outlet_identity(&updated));
+        updated = original.clone();
+        updated.encryption_method = "Xor".into();
+        assert_ne!(identity, outlet_identity(&updated));
+        updated = original;
+        updated.receiver = 3;
+        assert_ne!(identity, outlet_identity(&updated));
+    }
+
+    #[tokio::test]
+    async fn shutdown_removes_runtime_state_and_blocks_future_sync() {
+        let manager = ProxyManager::new();
+        let callback: OutputFuncType = Arc::new(|_| Box::pin(async {}));
+        manager
+            .outlets
+            .insert(7, Outlet::new(callback.clone(), "test outlet".into()));
+        manager
+            .inlets
+            .insert(7, Inlet::new(callback, "test inlet".into()));
+        manager.set_inlet_status(7, 0, true, String::new(), "127.0.0.1:0".into());
+
+        manager.shutdown().await;
+        assert!(manager.outlets.is_empty());
+        assert!(manager.inlets.is_empty());
+        assert!(manager.inlet_status.is_empty());
+
+        // A later sync must return before consulting global tunnel state or
+        // rebuilding either runtime.
+        manager.sync_tunnels().await;
+        assert!(manager.outlets.is_empty());
+        assert!(manager.inlets.is_empty());
+        manager.set_inlet_status(8, 0, true, String::new(), "127.0.0.1:0".into());
+        assert!(manager.inlet_status.is_empty());
     }
 }

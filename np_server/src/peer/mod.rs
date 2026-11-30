@@ -1,7 +1,9 @@
 mod handle_push;
 mod handle_request;
 mod handle_response;
-use crate::global::config::GLOBAL_CONFIG;
+use crate::global::config::{
+    default_authentication_timeout_secs, default_frame_timeout_secs, GLOBAL_CONFIG,
+};
 use crate::global::forward_rule::{
     resolve_unsatisfied_sniff, select_forward_rule, SelectResult, ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES,
     ILLEGAL_TRAFFIC_SNIFF_TIMEOUT,
@@ -20,7 +22,7 @@ use np_base::net::WriterMessage;
 use np_proto::message_map::{encode_raw_message, get_message_id, get_message_size, MessageType};
 use np_proto::{generic, message_map};
 use sea_orm::ActiveValue::Set;
-use sea_orm::{ActiveModelTrait, EntityTrait};
+use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait};
 use socket2::{SockRef, TcpKeepalive};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicI64, AtomicU64};
@@ -77,6 +79,9 @@ pub struct Peer {
     login_record_id: u32,
     /// 非法流量嗅探截止时间。自首个非 0x21 字节时设置，不会随后续字节刷新。
     sniff_deadline: Option<StdInstant>,
+    authentication_deadline: Option<StdInstant>,
+    frame_deadline: Option<StdInstant>,
+    frame_timeout: Duration,
 }
 
 impl Peer {
@@ -95,6 +100,11 @@ impl Peer {
             last_recv_time: None,
             login_record_id: 0,
             sniff_deadline: None,
+            authentication_deadline: Some(
+                StdInstant::now() + Duration::from_secs(default_authentication_timeout_secs()),
+            ),
+            frame_deadline: None,
+            frame_timeout: Duration::from_secs(default_frame_timeout_secs()),
         }
     }
 
@@ -104,26 +114,31 @@ impl Peer {
         serial: i32,
         message: &MessageType,
     ) -> anyhow::Result<()> {
-        assert!(serial < 0);
+        anyhow::ensure!(serial < 0, "invalid request serial");
+        let response_serial = serial
+            .checked_neg()
+            .ok_or_else(|| anyhow!("invalid request serial"))?;
         // 委托给 Player::send_response，统一统计出站流量
         if self.connection_kind == PeerConnectionKind::Control {
             if let Some(ref player) = self.player {
                 return player.read().await.send_response(serial, message);
             }
         }
-        package_and_send_message(&self.tx, -serial, message, true)
+        package_and_send_message(&self.tx, response_serial, message, true)
     }
 
     #[inline]
     pub(crate) fn mark_control_connection(&mut self) {
         self.connection_kind = PeerConnectionKind::Control;
         self.connection_id = u64::from(self.session_id);
+        self.authentication_deadline = None;
     }
 
     #[inline]
     pub(crate) fn mark_forward_connection(&mut self, connection_id: u64) {
         self.connection_kind = PeerConnectionKind::Forward;
         self.connection_id = connection_id;
+        self.authentication_deadline = None;
     }
 
     #[inline]
@@ -230,7 +245,11 @@ impl Peer {
     /// 创建流量转发通道
     async fn create_traffic_forward_channel(&mut self, addr: SocketAddr) -> anyhow::Result<()> {
         if let Some(ref tx) = self.tx {
-            let stream = TcpStream::connect(addr).await?;
+            let timeout = self
+                .authentication_deadline
+                .map(|d| d.saturating_duration_since(StdInstant::now()))
+                .unwrap_or(Duration::from_secs(default_authentication_timeout_secs()));
+            let stream = tokio::time::timeout(timeout, TcpStream::connect(addr)).await??;
 
             // 设置 TCP 保活。
             let ka = TcpKeepalive::new().with_time(Duration::from_secs(30));
@@ -255,6 +274,8 @@ impl Peer {
             });
             self.traffic_forward_writer = Some(writer);
             self.clear_sniff_deadline();
+            self.authentication_deadline = None;
+            self.frame_deadline = None;
             Ok(())
         } else {
             Err(anyhow!("tx is none"))
@@ -314,50 +335,12 @@ impl Peer {
             }
         }
     }
-}
 
-#[async_trait]
-impl SessionDelegate for Peer {
-    async fn on_session_start(
-        &mut self,
-        session_id: u32,
-        addr: &SocketAddr,
-        tx: UnboundedSender<WriterMessage>,
-    ) -> anyhow::Result<()> {
-        self.tx = Some(tx);
-        self.session_id = session_id;
-        self.addr = *addr;
-        Ok(())
-    }
-
-    // 会话关闭回调
-    async fn on_session_close(&mut self) -> anyhow::Result<()> {
+    async fn close_session(&mut self, db: Option<&DatabaseConnection>) -> anyhow::Result<()> {
         self.tx.take();
+        let login_record_id = std::mem::take(&mut self.login_record_id);
 
-        // 更新登出时间
-        if self.login_record_id > 0 {
-            let now = Utc::now().naive_utc();
-            let db = GLOBAL_DB_POOL.get().unwrap();
-            if let Some(record) = login_history::Entity::find_by_id(self.login_record_id)
-                .one(db)
-                .await?
-            {
-                let login_time = record.login_time;
-                let duration = (now - login_time).num_seconds().max(0) as i32;
-                let mut active: login_history::ActiveModel = record.into();
-                active.logout_time = Set(Some(now));
-                active.duration_secs = Set(Some(duration));
-                if let Err(e) = active.update(db).await {
-                    error!(
-                        "update login history logout failed, record_id:{}, error:{}",
-                        self.login_record_id, e
-                    );
-                }
-            }
-        }
-        self.login_record_id = 0;
-
-        // 合并为单次写锁，避免 read-check → write-act 的 TOCTOU 窗口
+        // Session cleanup must complete before any fallible database operation.
         if let Some(player) = self.player.take() {
             let mut p = player.write().await;
             match self.connection_kind {
@@ -371,19 +354,69 @@ impl SessionDelegate for Peer {
                 }
             }
         }
-        // 关闭流量转发通道
         if let Some(mut writer) = self.traffic_forward_writer.take() {
             let _ = writer.shutdown().await;
         }
+
+        if login_record_id > 0 {
+            if let Some(db) = db {
+                let result: anyhow::Result<()> = async {
+                    if let Some(record) = login_history::Entity::find_by_id(login_record_id)
+                        .one(db)
+                        .await?
+                    {
+                        let now = Utc::now().naive_utc();
+                        let duration = (now - record.login_time).num_seconds().max(0) as i32;
+                        let mut active: login_history::ActiveModel = record.into();
+                        active.logout_time = Set(Some(now));
+                        active.duration_secs = Set(Some(duration));
+                        active.update(db).await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = result {
+                    error!("update login history logout failed, record_id:{login_record_id}, error:{error}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl SessionDelegate for Peer {
+    async fn on_session_start(
+        &mut self,
+        session_id: u32,
+        addr: &SocketAddr,
+        tx: UnboundedSender<WriterMessage>,
+    ) -> anyhow::Result<()> {
+        self.tx = Some(tx);
+        self.session_id = session_id;
+        self.addr = *addr;
+        self.authentication_deadline = Some(
+            StdInstant::now()
+                + Duration::from_secs(GLOBAL_CONFIG.authentication_timeout_secs.max(1)),
+        );
+        self.frame_timeout = Duration::from_secs(GLOBAL_CONFIG.frame_timeout_secs.max(1));
         Ok(())
     }
 
+    // 会话关闭回调
+    async fn on_session_close(&mut self) -> anyhow::Result<()> {
+        self.close_session(GLOBAL_DB_POOL.get()).await
+    }
+
     fn read_deadline(&self) -> Option<StdInstant> {
-        if self.is_sniffing() {
-            self.sniff_deadline
-        } else {
-            None
-        }
+        [
+            self.authentication_deadline,
+            self.frame_deadline,
+            self.sniff_deadline,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     fn max_additional_read(&self, buffer_len: usize) -> Option<usize> {
@@ -397,6 +430,15 @@ impl SessionDelegate for Peer {
     }
 
     async fn on_read_timeout(&mut self, buffer: &mut BytesMut) -> anyhow::Result<()> {
+        let now = StdInstant::now();
+        anyhow::ensure!(
+            !self.authentication_deadline.is_some_and(|d| d <= now),
+            "authentication deadline reached"
+        );
+        anyhow::ensure!(
+            !self.frame_deadline.is_some_and(|d| d <= now),
+            "frame deadline reached"
+        );
         if self.is_sniffing() {
             self.finalize_unsatisfied_sniff(buffer).await?;
         }
@@ -443,6 +485,10 @@ impl SessionDelegate for Peer {
             return Ok(None);
         }
 
+        if !buffer.is_empty() && self.frame_deadline.is_none() {
+            self.frame_deadline = Some(StdInstant::now() + self.frame_timeout);
+        }
+
         // 数据小于5字节,继续读取数据
         if buffer.len() < 5 {
             return Ok(None);
@@ -466,6 +512,7 @@ impl SessionDelegate for Peer {
 
         // 拆出这个包的数据
         let frame = buffer.split_to(5 + len).split_off(5).freeze();
+        self.frame_deadline = None;
 
         Ok(Some(frame))
     }
@@ -480,6 +527,7 @@ impl SessionDelegate for Peer {
 
         // 消息序号
         let serial: i32 = BigEndian::read_i32(&frame[0..4]);
+        anyhow::ensure!(serial != i32::MIN, "invalid request serial");
         // 消息类型id
         let msg_id: u32 = BigEndian::read_u32(&frame[4..8]);
 
@@ -522,6 +570,9 @@ impl SessionDelegate for Peer {
                     Err(err) => {
                         error!("Request error: {}, message id: {}", err, msg_id);
 
+                        if serial >= 0 {
+                            return Err(err);
+                        }
                         self.send_response(
                             serial,
                             &MessageType::GenericError(generic::Error {
@@ -535,17 +586,17 @@ impl SessionDelegate for Peer {
             }
             Err(err) => {
                 debug!("decode message error: {err}");
-                // self.send_http_404_response().await?;
-
-                // 消息解码失败
-                self.send_response(
-                    serial,
-                    &MessageType::GenericError(generic::Error {
-                        number: generic::ErrorCode::InternalError.into(),
-                        message: format!("decode message error: {}", err),
-                    }),
-                )
-                .await?;
+                // Only requests have response serials; malformed pushes/responses close quietly.
+                if serial < 0 {
+                    self.send_response(
+                        serial,
+                        &MessageType::GenericError(generic::Error {
+                            number: generic::ErrorCode::InternalError.into(),
+                            message: format!("decode message error: {}", err),
+                        }),
+                    )
+                    .await?;
+                }
 
                 return Err(anyhow!(err));
             }
@@ -592,7 +643,7 @@ mod npipe_frame_tests {
     #[test]
     fn initial_read_is_limited_before_sniffing_starts() {
         let mut peer = Peer::new("tcp");
-        assert!(peer.read_deadline().is_none());
+        assert!(peer.read_deadline().is_some());
         assert_eq!(
             peer.max_additional_read(0),
             Some(ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES)
@@ -619,7 +670,7 @@ mod npipe_frame_tests {
         let mut buf = BytesMut::from(&raw[..ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES]);
 
         assert!(peer.on_try_extract_frame(&mut buf).await.unwrap().is_none());
-        assert!(peer.read_deadline().is_none());
+        assert!(peer.frame_deadline.is_some());
         assert_eq!(peer.max_additional_read(buf.len()), None);
 
         buf.extend_from_slice(&raw[ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES..]);
@@ -662,5 +713,94 @@ mod npipe_frame_tests {
         assert!(out.is_none());
         assert_eq!(buf.len(), raw.len());
         assert!(peer.sniff_deadline.is_none());
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_deadline_cannot_be_refreshed_by_partial_frames() {
+        let mut peer = Peer::new("tcp");
+        let deadline = StdInstant::now() - Duration::from_millis(1);
+        peer.authentication_deadline = Some(deadline);
+        let mut buffer = BytesMut::from(&b"\x21\x00\x00"[..]);
+        peer.on_try_extract_frame(&mut buffer).await.unwrap();
+        assert_eq!(peer.read_deadline(), Some(deadline));
+        assert!(peer.on_read_timeout(&mut buffer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn authenticated_partial_frame_has_a_fixed_deadline() {
+        let mut peer = Peer::new("tcp");
+        peer.mark_control_connection();
+        assert_eq!(peer.read_deadline(), None);
+        let mut buffer = BytesMut::from(&b"\x21\x00"[..]);
+        peer.on_try_extract_frame(&mut buffer).await.unwrap();
+        let deadline = peer.read_deadline().unwrap();
+        buffer.extend_from_slice(&[0]);
+        peer.on_try_extract_frame(&mut buffer).await.unwrap();
+        assert_eq!(peer.read_deadline(), Some(deadline));
+        peer.frame_deadline = Some(StdInstant::now() - Duration::from_millis(1));
+        assert!(peer.on_read_timeout(&mut buffer).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn malformed_message_serials_close_without_panicking_or_invalid_replies() {
+        for serial in [0_i32, 1, -1, i32::MIN] {
+            let mut peer = Peer::new("tcp");
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            peer.tx = Some(tx);
+            let mut frame = Vec::new();
+            frame.extend_from_slice(&serial.to_be_bytes());
+            frame.extend_from_slice(&u32::MAX.to_be_bytes());
+            assert!(peer.on_recv_frame(Bytes::from(frame)).await.is_err());
+            if serial == -1 {
+                let WriterMessage::Send(frame, _) = rx.try_recv().unwrap() else {
+                    panic!("expected error response");
+                };
+                assert_eq!(BigEndian::read_i32(&frame[5..9]), 1);
+            } else {
+                assert!(rx.try_recv().is_err());
+            }
+            assert!(
+                peer.send_response(serial, &MessageType::None)
+                    .await
+                    .is_err()
+                    || serial == -1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn database_failure_cannot_skip_control_or_forward_cleanup() {
+        let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+        db.close_by_ref().await.unwrap();
+        let player = Player::new(123);
+        let addr = "127.0.0.1:1234".parse().unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let token = {
+            let mut p = player.write().await;
+            p.on_connect_session(10, tx, &addr, "tcp");
+            let token = p.configure_transport(2, 0, 60, false);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            p.add_forward_connection(20, 20, tx, &addr).unwrap();
+            token
+        };
+        let mut forward = Peer::new("tcp");
+        forward.player = Some(player.clone());
+        forward.session_id = 20;
+        forward.mark_forward_connection(20);
+        forward.login_record_id = 1;
+        forward.close_session(Some(&db)).await.unwrap();
+        assert!(!player.read().await.has_forward_connections());
+        assert!(player.read().await.is_valid_transport_token(&token));
+
+        let mut control = Peer::new("tcp");
+        control.player = Some(player.clone());
+        control.session_id = 10;
+        control.mark_control_connection();
+        control.login_record_id = 2;
+        control.close_session(Some(&db)).await.unwrap();
+        assert!(!player.read().await.is_online());
+        assert!(!player.read().await.is_valid_transport_token(&token));
+        assert_eq!(control.login_record_id, 0);
+        assert!(control.player.is_none());
     }
 }

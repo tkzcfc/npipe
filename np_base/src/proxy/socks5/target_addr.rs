@@ -184,6 +184,9 @@ pub fn read_address(data: &[u8], atyp: u8) -> anyhow::Result<Option<(TargetAddr,
         }
         SOCKS5_ADDR_TYPE_DOMAIN_NAME => {
             debug!("Address type `domain`");
+            if data.is_empty() {
+                return Ok(None);
+            }
             let len = data[0] as usize + 1;
             addr_data_len = 2 + len;
 
@@ -193,6 +196,9 @@ pub fn read_address(data: &[u8], atyp: u8) -> anyhow::Result<Option<(TargetAddr,
                 let domain = data[1..len].into();
                 // make sure the bytes are correct utf8 string
                 let domain = String::from_utf8(domain)?;
+                if domain.is_empty() {
+                    return Err(anyhow!("empty SOCKS5 domain name"));
+                }
                 Addr::Domain(domain)
             }
         }

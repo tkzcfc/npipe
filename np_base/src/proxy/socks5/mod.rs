@@ -64,6 +64,7 @@ enum Status {
 pub struct Socks5Context {
     status: Status,
     buffer: Vec<u8>,
+    pending_data: Vec<u8>,
     write_to_peer_tx: Option<UnboundedSender<WriterMessage>>,
     target_addr: Option<TargetAddr>,
 
@@ -94,23 +95,50 @@ impl ProxyContext for Socks5Context {
         ctx_data: Arc<ProxyContextData>,
         data: Bytes,
     ) -> anyhow::Result<()> {
-        match &self.status {
-            Status::Init => {
+        let stage = match &self.status {
+            Status::Init => 0,
+            Status::Verification => 1,
+            Status::Connect => 2,
+            Status::Connecting(true) => 3,
+            Status::Connecting(false) => 4,
+            Status::RunWithTcp => 5,
+            Status::RunWithUdp(_) => 6,
+        };
+        match stage {
+            0..=2 => {
                 self.append_handshake(&data)?;
-                self.on_socks5_init()?;
+                loop {
+                    let old_status = match &self.status {
+                        Status::Init => 0,
+                        Status::Verification => 1,
+                        Status::Connect => 2,
+                        _ => break,
+                    };
+                    match old_status {
+                        0 => self.on_socks5_init()?,
+                        1 => self.on_socks5_verification()?,
+                        2 => self.on_socks5_connect().await?,
+                        _ => unreachable!(),
+                    }
+                    let new_status = match &self.status {
+                        Status::Init => 0,
+                        Status::Verification => 1,
+                        Status::Connect => 2,
+                        _ => break,
+                    };
+                    if new_status == old_status {
+                        break;
+                    }
+                }
             }
-            Status::Verification => {
-                self.append_handshake(&data)?;
-                self.on_socks5_verification()?;
+            3 => {
+                if self.pending_data.len().saturating_add(data.len()) > MAX_SOCKS5_HANDSHAKE {
+                    anyhow::bail!("socks5 pending data exceeds {MAX_SOCKS5_HANDSHAKE} bytes");
+                }
+                self.pending_data.extend_from_slice(&data);
             }
-            Status::Connect => {
-                self.append_handshake(&data)?;
-                self.on_socks5_connect().await?;
-            }
-            Status::Connecting(_) => {
-                warn!("Status::Connecting should not receive other data");
-            }
-            Status::RunWithTcp => {
+            4 => {}
+            5 => {
                 let encoded = ctx_data
                     .common_data
                     .encode_data_and_limiting(data) // data: Bytes，无需 to_vec()
@@ -123,9 +151,10 @@ impl ProxyContext for Socks5Context {
                     ))
                     .await?;
             }
-            Status::RunWithUdp(_) => {
+            6 => {
                 warn!("SOCKS5_CMD_UDP_ASSOCIATE mode should not receive other data");
             }
+            _ => unreachable!("unknown SOCKS5 state"),
         }
 
         Ok(())
@@ -178,6 +207,7 @@ impl Socks5Context {
         Self {
             status: Status::Init,
             buffer: vec![],
+            pending_data: vec![],
             write_to_peer_tx: None,
             target_addr: None,
             udp_task_cancel_token: None,
@@ -329,12 +359,11 @@ impl Socks5Context {
         // +----+-----+-------+------+----------+----------+
         // | 1  |  1  | X'00' |  1   | Variable |    2     |
         // +----+-----+-------+------+----------+----------+
-        if self.buffer.len() < 8 {
+        if self.buffer.len() < 4 {
             return Ok(());
         }
 
-        // 直接按下标读取头部 4 字节，不 drain 也不分配 Vec；
-        // 失败/不支持时无需 splice 还原，成功时 buffer.clear() 清空即可。
+        // 直接按下标读取头部 4 字节；解析成功后只消费请求，保留其后的 CONNECT 数据。
         let ver = self.buffer[0];
         let cmd = self.buffer[1];
         let rsv = self.buffer[2];
@@ -395,11 +424,11 @@ impl Socks5Context {
 
                         self.target_addr = Some(target_addr);
                         // addr_data_len 是相对于 buffer[4..] 的长度
-                        let body_len = self.buffer.len() - 4;
-                        if addr_data_len != body_len {
-                            warn!("Address data length error, address data length: {}, actual length: {}", addr_data_len, body_len);
+                        let tail_start = 4 + addr_data_len;
+                        if is_tcp {
+                            self.pending_data
+                                .extend_from_slice(&self.buffer[tail_start..]);
                         }
-
                         self.buffer.clear();
                         self.status = Status::Connecting(is_tcp);
                     }
@@ -526,9 +555,12 @@ impl Socks5Context {
     async fn on_recv_o2i_connect(&mut self, success: bool) -> anyhow::Result<()> {
         match self.status {
             Status::Connecting(is_tcp) if self.target_addr.is_some() => {
+                let mut close_after_response = false;
+                let mut handshake_succeeded = false;
                 let response: Vec<u8> = if success {
                     if is_tcp {
                         self.status = Status::RunWithTcp;
+                        handshake_succeeded = true;
                         vec![
                             SOCKS5_VERSION,
                             0x00,
@@ -541,21 +573,29 @@ impl Socks5Context {
                             0x00,
                             0x00,
                         ]
-                    } else if let Ok(data) = self.udp_bind().await {
-                        data
                     } else {
-                        vec![
-                            SOCKS5_VERSION,
-                            0x04, // 0x04主机不可达
-                            0x00,
-                            0x01,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                            0x00,
-                        ]
+                        match self.udp_bind().await {
+                            Ok(data) => {
+                                handshake_succeeded = true;
+                                data
+                            }
+                            Err(err) => {
+                                warn!("socks5 UDP bind error: {err}");
+                                close_after_response = true;
+                                vec![
+                                    SOCKS5_VERSION,
+                                    0x04, // 0x04主机不可达
+                                    0x00,
+                                    0x01,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                    0x00,
+                                ]
+                            }
+                        }
                     }
                 } else {
                     vec![
@@ -571,11 +611,38 @@ impl Socks5Context {
                         0x00,
                     ]
                 };
+                if handshake_succeeded {
+                    self.ctx_data.as_ref().unwrap().complete_handshake();
+                }
                 let _ = self
                     .write_to_peer_tx
                     .as_ref()
                     .unwrap()
                     .send(WriterMessage::Send(Bytes::from(response), true));
+                if close_after_response {
+                    let _ = self
+                        .write_to_peer_tx
+                        .as_ref()
+                        .unwrap()
+                        .send(WriterMessage::CloseDelayed(Duration::from_millis(10)));
+                }
+                if success && is_tcp {
+                    let pending = std::mem::take(&mut self.pending_data);
+                    if !pending.is_empty() {
+                        let ctx_data = self.ctx_data.as_ref().unwrap();
+                        let encoded = ctx_data
+                            .common_data
+                            .encode_data_and_limiting(Bytes::from(pending))
+                            .await?;
+                        ctx_data
+                            .output
+                            .send(ProxyMessage::I2oSendData(
+                                ctx_data.get_session_id(),
+                                encoded,
+                            ))
+                            .await?;
+                    }
+                }
             }
             _ => {}
         }
@@ -801,5 +868,140 @@ mod udp_tests {
         invalid[2] = 0;
         invalid[0] = 1;
         assert!(parse_udp_packet(&invalid).is_err());
+        assert!(parse_udp_packet(&[0, 0, 0, SOCKS5_ADDR_TYPE_DOMAIN_NAME]).is_err());
+        for packet in [
+            vec![0, 0, 0, SOCKS5_ADDR_TYPE_IPV4],
+            vec![0, 0, 0, SOCKS5_ADDR_TYPE_IPV4, 127, 0],
+            vec![0, 0, 0, SOCKS5_ADDR_TYPE_IPV6, 0, 1, 2],
+            vec![0, 0, 0, SOCKS5_ADDR_TYPE_DOMAIN_NAME, 3, b'a'],
+        ] {
+            assert!(parse_udp_packet(&packet).is_err(), "packet={packet:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod handshake_tests {
+    use super::*;
+    use crate::proxy::inlet::InletDataEx;
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn coalesced_handshake_stages_and_connect_tail_are_preserved() {
+        let (output, mut output_rx) = mpsc::channel(16);
+        let ctx = Arc::new(ProxyContextData::new(
+            InletProxyType::SOCKS5,
+            String::new(),
+            output,
+            SessionCommonInfo::from_method_name(true, false, String::new()),
+            Arc::new(InletDataEx::new("user".into(), "pass".into())),
+        ));
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        let mut socks = Socks5Context::new();
+        socks
+            .on_start(ctx, "127.0.0.1:12345".parse().unwrap(), writer)
+            .await
+            .unwrap();
+        let mut input = vec![
+            5,
+            1,
+            SOCKS5_AUTH_METHOD_PASSWORD, // greeting
+            1,
+            4,
+            b'u',
+            b's',
+            b'e',
+            b'r',
+            4,
+            b'p',
+            b'a',
+            b's',
+            b's', // auth
+            5,
+            1,
+            0,
+            SOCKS5_ADDR_TYPE_IPV4,
+            127,
+            0,
+            0,
+            1,
+            0,
+            80, // CONNECT
+        ];
+        input.extend_from_slice(b"xy");
+        socks
+            .on_recv_peer_data(
+                socks.ctx_data.as_ref().unwrap().clone(),
+                Bytes::copy_from_slice(&input),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(socks.status, Status::Connecting(true)));
+        assert_eq!(socks.pending_data, b"xy");
+        assert!(matches!(
+            output_rx.recv().await,
+            Some(ProxyMessage::I2oConnect(..))
+        ));
+
+        socks
+            .on_recv_peer_data(
+                socks.ctx_data.as_ref().unwrap().clone(),
+                Bytes::from_static(b"z"),
+            )
+            .await
+            .unwrap();
+        socks.on_recv_o2i_connect(true).await.unwrap();
+        assert!(
+            matches!(writer_rx.recv().await, Some(WriterMessage::Send(data, true)) if data.as_ref() == [SOCKS5_VERSION, SOCKS5_AUTH_METHOD_PASSWORD])
+        );
+        assert!(matches!(
+            writer_rx.recv().await,
+            Some(WriterMessage::Send(data, true)) if data.as_ref() == [1, 0]
+        ));
+        assert!(
+            matches!(writer_rx.recv().await, Some(WriterMessage::Send(data, true)) if data.as_ref()[0..2] == [SOCKS5_VERSION, 0])
+        );
+        assert!(
+            matches!(output_rx.recv().await, Some(ProxyMessage::I2oSendData(_, data)) if data.as_ref() == b"xyz")
+        );
+        assert!(socks.ctx_data.as_ref().unwrap().read_deadline().is_none());
+    }
+
+    #[tokio::test]
+    async fn udp_bind_failure_sends_failure_then_closes_without_completing_handshake() {
+        let (output, _output_rx) = mpsc::channel(16);
+        let ctx = Arc::new(ProxyContextData::new(
+            InletProxyType::SOCKS5,
+            String::new(),
+            output,
+            SessionCommonInfo::from_method_name(true, false, String::new()),
+            Arc::new(InletDataEx::new(String::new(), String::new())),
+        ));
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        let mut socks = Socks5Context::new();
+        socks
+            .on_start(ctx.clone(), "127.0.0.1:12345".parse().unwrap(), writer)
+            .await
+            .unwrap();
+
+        // A missing peer address forces udp_bind() to fail after the socket bind succeeds.
+        socks.status = Status::Connecting(false);
+        socks.target_addr = Some(TargetAddr::Ip("127.0.0.1:0".parse().unwrap()));
+        socks.peer_addr = None;
+        socks.on_recv_o2i_connect(true).await.unwrap();
+
+        assert!(matches!(
+            writer_rx.recv().await,
+            Some(WriterMessage::Send(data, true)) if data.as_ref() == [
+                SOCKS5_VERSION, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            ]
+        ));
+        assert!(matches!(
+            writer_rx.recv().await,
+            Some(WriterMessage::CloseDelayed(duration)) if duration == Duration::from_millis(10)
+        ));
+        assert!(ctx.read_deadline().is_some());
+        assert!(matches!(socks.status, Status::Connecting(false)));
     }
 }

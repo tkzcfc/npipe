@@ -51,6 +51,17 @@ python tests/transport_smoke.py --max-connections 0 --min-connections 0
 
 `--tls` 会创建临时根 CA 和独立签发的服务器证书，并开启客户端对服务端证书的验证；QUIC 自动启用 TLS，需要系统中有 `openssl`。`--min-connections` 默认为 `2`；再次传输前默认空闲等待 `13` 秒，覆盖客户端和服务端的回收周期。使用 `--keep-temp` 可以保留数据库、配置及日志。连接失败、慢写、半帧写入取消、会话隔离、路径关闭同步和协议兼容回归由 `cargo test --workspace --locked` 覆盖。
 
+服务端安全与并发回归：先执行 `cargo build -p np_server --locked`，再运行 `python3 tests/server_hardening_test.py`。脚本只使用临时 SQLite 数据库和本机端口，覆盖并发隧道增删改、监听冲突及停用、禁用隧道双向拦截、更换接收端后的出口回包归属、认证与半包超时、异常协议序号后的在线状态清理，以及伪造代理头无法绕过登录限速。数据库不可用时的清理、限速过期回收和容量上限另由 Rust 单元测试覆盖。
+
+账号一致性与停服流量回归同样使用临时 SQLite 数据库：
+
+```bash
+python3 tests/account_consistency_test.py
+python3 tests/traffic_shutdown_test.py
+```
+
+前者验证并发创建、改名只有一个成功者及数据库唯一约束；后者验证 SIGTERM 后内存流量准确写入用户累计值和小时统计，并覆盖无流量及无监听配置的退出。代理握手超时、HTTP/SOCKS5 合包数据、固定隧道目标校验、异常 UDP 消息与流控额度回收由 `cargo test --workspace` 覆盖。
+
 ### 0.2 管理后台列表查询接口测试
 
 在隔离的临时 SQLite 与 loopback 端口上启动 `np_server`，覆盖用户/隧道列表的全量搜索、筛选、分页、权限隔离与 `query_version` 兼容。不会使用或修改项目根目录的 `data.db`。
@@ -207,6 +218,8 @@ python proxy_tester.py -v
 | `admin_api.py`    | npipe Admin REST API 客户端   |
 | `transport_smoke.py` | 双客户端、多隧道回显，验证传输协商、TLS 与连接池模式 |
 | `proxy_stress.py` | 代理多连接压力测试（自动启动全套环境）    |
+| `account_consistency_test.py` | 隔离服务器上的账号并发与用户名唯一约束 |
+| `traffic_shutdown_test.py` | 正常停服时流量持久化及退出行为 |
 | `tester_tcp.py`   | TCP 隧道测试逻辑                 |
 | `tester_udp.py`   | UDP 隧道测试逻辑                 |
 | `tester_socks5.py`| SOCKS5 代理测试逻辑（手动实现协议握手）   |

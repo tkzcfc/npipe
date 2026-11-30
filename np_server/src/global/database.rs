@@ -3,6 +3,7 @@ use crate::global::manager::GLOBAL_MANAGER;
 use crate::orm_entity::{
     login_history, operation_log, schema_version, traffic_hourly, tunnel, user,
 };
+use anyhow::Context;
 use chrono::{Duration as ChronoDuration, Utc};
 use sea_orm::sea_query::{Index, MysqlQueryBuilder, PostgresQueryBuilder, SqliteQueryBuilder};
 use sea_orm::ActiveValue::{NotSet, Set};
@@ -10,12 +11,20 @@ use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseConnection,
     DbBackend, EntityTrait, QueryFilter, Schema, Statement, TransactionTrait,
 };
+use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex, OnceCell};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
-const CURRENT_SCHEMA_VERSION: i32 = 4;
+mod user_identity;
+
+const CURRENT_SCHEMA_VERSION: i32 = 5;
 
 pub(crate) static GLOBAL_DB_POOL: OnceCell<DatabaseConnection> = OnceCell::const_new();
+static TRAFFIC_FLUSHER: OnceCell<(CancellationToken, Mutex<Option<JoinHandle<()>>>)> =
+    OnceCell::const_new();
+static TRAFFIC_FLUSH_LOCK: Mutex<()> = Mutex::const_new(());
 
 pub(crate) async fn init_database() -> anyhow::Result<()> {
     let mut opt = ConnectOptions::new(&GLOBAL_CONFIG.database_url);
@@ -228,7 +237,12 @@ async fn run_schema_migrations(db: &DatabaseConnection, backend: DbBackend) -> a
 
     if version < 4 {
         hash_existing_passwords(db).await?;
-        set_schema_version(db, CURRENT_SCHEMA_VERSION).await?;
+        set_schema_version(db, 4).await?;
+    }
+
+    if version < 5 {
+        user_identity::ensure_username_unique(db, backend).await?;
+        set_schema_version(db, 5).await?;
     }
 
     Ok(())
@@ -420,83 +434,152 @@ async fn backfill_total_traffic(db: &DatabaseConnection, backend: DbBackend) -> 
     Ok(())
 }
 
-pub(crate) fn start_traffic_flush_loop() {
-    tokio::spawn(async move {
-        traffic_flush_loop().await;
-    });
+pub(crate) async fn start_traffic_flush_loop() {
+    TRAFFIC_FLUSHER
+        .get_or_init(|| async {
+            let cancellation = CancellationToken::new();
+            let task_cancellation = cancellation.clone();
+            let handle = tokio::spawn(async move {
+                traffic_flush_loop(task_cancellation).await;
+            });
+            (cancellation, Mutex::new(Some(handle)))
+        })
+        .await;
+}
+
+pub(crate) async fn stop_traffic_flush_loop() -> anyhow::Result<()> {
+    let Some((cancellation, handle)) = TRAFFIC_FLUSHER.get() else {
+        return Ok(());
+    };
+    cancellation.cancel();
+    if let Some(handle) = handle.lock().await.take() {
+        handle.await.context("traffic flush task failed to join")?;
+    }
+    Ok(())
 }
 
 /// 每 5 分钟将玩家内存中的流量计数刷入数据库
-async fn traffic_flush_loop() {
+async fn traffic_flush_loop(cancellation: CancellationToken) {
     loop {
-        tokio::time::sleep(Duration::from_secs(300)).await;
-
-        let hour = Utc::now().format("%Y-%m-%d %H").to_string();
-        let db = GLOBAL_DB_POOL.get().expect("DB pool not initialized");
-
-        for entry in GLOBAL_MANAGER.player_manager.player_map.iter() {
-            let player_id = *entry.key();
-            let player = entry.value().clone();
-            let (rx, tx) = {
-                let player = player.read().await;
-                player.take_traffic()
-            };
-            if rx == 0 && tx == 0 {
-                continue;
-            }
-
-            // 查找当前小时的记录
-            let save_result = async {
-                let txn = db.begin().await?;
-
-                let existing = traffic_hourly::Entity::find()
-                    .filter(traffic_hourly::Column::UserId.eq(player_id))
-                    .filter(traffic_hourly::Column::Hour.eq(&hour))
-                    .one(&txn)
-                    .await?;
-
-                if let Some(model) = existing {
-                    let mut active: traffic_hourly::ActiveModel = model.into();
-                    active.bytes_in = Set(active.bytes_in.unwrap() + rx as i64);
-                    active.bytes_out = Set(active.bytes_out.unwrap() + tx as i64);
-                    active.update(&txn).await?;
-                } else {
-                    let new_row = traffic_hourly::ActiveModel {
-                        id: NotSet,
-                        user_id: Set(player_id),
-                        bytes_in: Set(rx as i64),
-                        bytes_out: Set(tx as i64),
-                        hour: Set(hour.clone()),
-                    };
-                    new_row.insert(&txn).await?;
+        tokio::select! {
+            _ = cancellation.cancelled() => break,
+            _ = tokio::time::sleep(Duration::from_secs(300)) => {
+                if let Err(err) = flush_traffic_once().await {
+                    log::error!("periodic traffic flush failed: {err:#}");
                 }
-
-                if let Some(model) = user::Entity::find_by_id(player_id).one(&txn).await? {
-                    let mut active: user::ActiveModel = model.into();
-                    active.total_bytes_in = Set(active.total_bytes_in.unwrap() + rx as i64);
-                    active.total_bytes_out = Set(active.total_bytes_out.unwrap() + tx as i64);
-                    active.update(&txn).await?;
+                if let Some(db) = GLOBAL_DB_POOL.get() {
+                    purge_expired_records(db).await;
                 }
-
-                txn.commit().await
-            }
-            .await;
-
-            if let Err(e) = save_result {
-                let player = player.read().await;
-                player.add_traffic(rx, tx);
-                log::error!(
-                    "traffic flush save error, restored counters, user_id:{}, rx:{}, tx:{}, error:{}",
-                    player_id,
-                    rx,
-                    tx,
-                    e
-                );
             }
         }
-
-        purge_expired_records(db).await;
     }
+}
+
+pub(crate) async fn flush_traffic_once() -> anyhow::Result<()> {
+    let _flush_guard = TRAFFIC_FLUSH_LOCK.lock().await;
+    let db = GLOBAL_DB_POOL
+        .get()
+        .context("database pool is not initialized")?;
+    let hour = Utc::now().format("%Y-%m-%d %H").to_string();
+
+    // Clone all player handles before awaiting so no DashMap references survive
+    // into asynchronous work.
+    let players = GLOBAL_MANAGER
+        .player_manager
+        .player_map
+        .iter()
+        .map(|entry| (*entry.key(), entry.value().clone()))
+        .collect::<Vec<_>>();
+
+    let mut failures = Vec::new();
+    for (player_id, player) in players {
+        if let Err(err) = persist_player_traffic(db, player_id, player, &hour).await {
+            failures.push(format!("user_id={player_id}: {err:#}"));
+        }
+    }
+
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        anyhow::bail!("traffic flush failed for {}", failures.join("; "))
+    }
+}
+
+async fn persist_player_traffic(
+    db: &DatabaseConnection,
+    player_id: u32,
+    player: Arc<tokio::sync::RwLock<crate::player::Player>>,
+    hour: &str,
+) -> anyhow::Result<()> {
+    let (rx, tx) = {
+        let player = player.read().await;
+        player.take_traffic()
+    };
+    if rx == 0 && tx == 0 {
+        return Ok(());
+    }
+
+    let save_result = async {
+        let rx = i64::try_from(rx).context("inbound traffic exceeds database integer range")?;
+        let tx = i64::try_from(tx).context("outbound traffic exceeds database integer range")?;
+        let txn = db.begin().await?;
+
+        let existing = traffic_hourly::Entity::find()
+            .filter(traffic_hourly::Column::UserId.eq(player_id))
+            .filter(traffic_hourly::Column::Hour.eq(hour))
+            .one(&txn)
+            .await?;
+
+        if let Some(model) = existing {
+            let mut active: traffic_hourly::ActiveModel = model.into();
+            active.bytes_in = Set(active
+                .bytes_in
+                .unwrap()
+                .checked_add(rx)
+                .context("hourly inbound traffic overflow")?);
+            active.bytes_out = Set(active
+                .bytes_out
+                .unwrap()
+                .checked_add(tx)
+                .context("hourly outbound traffic overflow")?);
+            active.update(&txn).await?;
+        } else {
+            let new_row = traffic_hourly::ActiveModel {
+                id: NotSet,
+                user_id: Set(player_id),
+                bytes_in: Set(rx),
+                bytes_out: Set(tx),
+                hour: Set(hour.to_owned()),
+            };
+            new_row.insert(&txn).await?;
+        }
+
+        if let Some(model) = user::Entity::find_by_id(player_id).one(&txn).await? {
+            let mut active: user::ActiveModel = model.into();
+            active.total_bytes_in = Set(active
+                .total_bytes_in
+                .unwrap()
+                .checked_add(rx)
+                .context("total inbound traffic overflow")?);
+            active.total_bytes_out = Set(active
+                .total_bytes_out
+                .unwrap()
+                .checked_add(tx)
+                .context("total outbound traffic overflow")?);
+            active.update(&txn).await?;
+        }
+
+        txn.commit().await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+
+    if let Err(err) = save_result {
+        player.read().await.add_traffic(rx, tx);
+        return Err(err)
+            .with_context(|| format!("failed to persist traffic counters (rx={rx}, tx={tx})"));
+    }
+    Ok(())
 }
 
 const LOGIN_HISTORY_KEEP_DAYS: i64 = 90;
@@ -545,5 +628,26 @@ async fn purge_expired_records(db: &DatabaseConnection) {
         }
         Err(err) => log::error!("purge traffic_hourly failed: {err}"),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failed_transaction_restores_taken_traffic_counters() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let player = crate::player::Player::new(42);
+        player.read().await.add_traffic(123, 456);
+
+        let error = persist_player_traffic(&db, 42, player.clone(), "2026-01-02 03")
+            .await
+            .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("failed to persist traffic counters"));
+        assert_eq!(player.read().await.get_traffic(), (123, 456));
     }
 }

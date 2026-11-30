@@ -229,7 +229,7 @@ pub async fn main() -> anyhow::Result<()> {
 
     if set.is_empty() {
         error!("No listening address configured");
-        return Ok(());
+        return global::shutdown_global().await;
     }
 
     tokio::spawn(async move {
@@ -256,5 +256,6 @@ pub async fn main() -> anyhow::Result<()> {
 
     info!("All server services have exited.");
 
+    global::shutdown_global().await?;
     Ok(())
 }

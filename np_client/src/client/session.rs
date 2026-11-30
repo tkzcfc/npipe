@@ -5,7 +5,7 @@ use byteorder::{BigEndian, ByteOrder};
 use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use np_base::proxy::inlet::{Inlet, InletDataEx, InletProxyType};
-use np_base::proxy::outlet::Outlet;
+use np_base::proxy::outlet::{Outlet, OutletPolicy};
 use np_base::proxy::{OutputFuncType, ProxyMessage};
 use np_proto::class_def::{Tunnel, TunnelPoint};
 use np_proto::client_server::{InletStatusNtf, LoginReq};
@@ -477,6 +477,14 @@ where
             .filter(|t| t.enabled && t.sender == self.player_id)
         {
             if !self.outlets.contains_key(&tunnel.id) {
+                let tunnel_type = u32::try_from(tunnel.tunnel_type)
+                    .ok()
+                    .map(InletProxyType::from_u32)
+                    .unwrap_or(InletProxyType::UNKNOWN);
+                if matches!(&tunnel_type, InletProxyType::UNKNOWN) {
+                    error!("unsupported outlet tunnel type {}", tunnel.tunnel_type);
+                    continue;
+                }
                 let this_machine = tunnel.receiver == tunnel.sender;
                 let inlets = self.inlets.clone();
                 let outlets = self.outlets.clone();
@@ -510,10 +518,20 @@ where
                         }
                     })
                 });
-                debug!("+ outlet({})", outlet_description(tunnel));
+                let outlet_desc = outlet_description(tunnel);
+                let outlet_policy = OutletPolicy::new(
+                    tunnel_type,
+                    tunnel
+                        .endpoint
+                        .as_ref()
+                        .map_or(String::new(), |point| point.addr.clone()),
+                    tunnel.is_compressed,
+                    tunnel.encryption_method.clone(),
+                );
+                debug!("+ outlet({outlet_desc})");
                 self.outlets.insert(
                     tunnel_id,
-                    Outlet::new(outlet_output, outlet_description(tunnel)),
+                    Outlet::new_with_policy(outlet_output, outlet_desc, outlet_policy),
                 );
             }
         }
@@ -674,8 +692,15 @@ fn fmt_point(point: &Option<TunnelPoint>) -> String {
 
 fn outlet_description(tunnel: &Tunnel) -> String {
     format!(
-        "tunnel#{} sender:{} enabled:{}",
-        tunnel.id, tunnel.sender, tunnel.enabled
+        "tunnel#{} sender:{} receiver:{} enabled:{} type:{} endpoint:{} compressed:{} encryption:{}",
+        tunnel.id,
+        tunnel.sender,
+        tunnel.receiver,
+        tunnel.enabled,
+        tunnel.tunnel_type,
+        fmt_point(&tunnel.endpoint),
+        tunnel.is_compressed,
+        tunnel.encryption_method,
     )
 }
 
@@ -791,6 +816,39 @@ mod tests {
         assert_eq!(session.inlet_configs.get(&config.id), Some(&config));
         session.sync_tunnels(&[]).await;
         assert!(session.inlet_configs.is_empty());
+        session.transport.request_shutdown();
+        cleanup.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outlet_policy_changes_recreate_the_runtime_outlet() {
+        let (mut session, cleanup, _peer) = session();
+        let mut config = tunnel();
+        config.sender = session.player_id;
+        config.receiver = 2;
+        session.sync_tunnels(&[config.clone()]).await;
+        let mut previous = session.outlets.get(&config.id).unwrap().clone();
+
+        for change in 0..4 {
+            match change {
+                0 => config.tunnel_type = 1,
+                1 => {
+                    config.tunnel_type = 0;
+                    config.endpoint = Some(TunnelPoint {
+                        addr: "127.0.0.1:81".into(),
+                        ..Default::default()
+                    });
+                }
+                2 => config.is_compressed = !config.is_compressed,
+                _ => config.encryption_method = "Xor".into(),
+            }
+            session.sync_tunnels(&[config.clone()]).await;
+            let current = session.outlets.get(&config.id).unwrap().clone();
+            assert!(!Arc::ptr_eq(&previous, &current));
+            previous = current;
+        }
+
+        session.sync_tunnels(&[]).await;
         session.transport.request_shutdown();
         cleanup.await.unwrap();
     }

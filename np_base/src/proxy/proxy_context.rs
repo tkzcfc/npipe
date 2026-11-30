@@ -10,11 +10,16 @@ use log::error;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{Sender, UnboundedSender};
+
+pub(crate) const PROXY_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 // 通用的父类结构体
 pub(crate) struct ProxyContextData {
     session_id: AtomicU32,
+    handshake_deadline: Option<Instant>,
+    handshake_complete: AtomicBool,
 
     pub(crate) inlet_proxy_type: InletProxyType,
     pub(crate) output_addr: String,
@@ -31,10 +36,35 @@ impl ProxyContextData {
         common_data: SessionCommonInfo,
         data_ex: Arc<InletDataEx>,
     ) -> Self {
+        Self::new_with_handshake_timeout(
+            inlet_proxy_type,
+            output_addr,
+            output,
+            common_data,
+            data_ex,
+            PROXY_HANDSHAKE_TIMEOUT,
+        )
+    }
+
+    fn new_with_handshake_timeout(
+        inlet_proxy_type: InletProxyType,
+        output_addr: String,
+        output: Sender<ProxyMessage>,
+        common_data: SessionCommonInfo,
+        data_ex: Arc<InletDataEx>,
+        timeout: Duration,
+    ) -> Self {
+        let handshake_deadline = matches!(
+            &inlet_proxy_type,
+            InletProxyType::HTTP | InletProxyType::SOCKS5
+        )
+        .then(|| Instant::now() + timeout);
         Self {
             inlet_proxy_type,
             output_addr,
             session_id: AtomicU32::new(0),
+            handshake_deadline,
+            handshake_complete: AtomicBool::new(false),
             output,
             common_data,
             data_ex,
@@ -47,6 +77,44 @@ impl ProxyContextData {
 
     pub fn set_session_id(&self, session_id: u32) {
         self.session_id.store(session_id, Ordering::Relaxed);
+    }
+
+    pub fn complete_handshake(&self) {
+        self.handshake_complete.store(true, Ordering::Release);
+    }
+
+    pub fn read_deadline(&self) -> Option<Instant> {
+        if self.handshake_complete.load(Ordering::Acquire) {
+            None
+        } else {
+            self.handshake_deadline
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proxy::inlet::InletDataEx;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn handshake_deadline_is_fixed_and_completion_disarms_it() {
+        let (output, _output_rx) = mpsc::channel(1);
+        let context = ProxyContextData::new_with_handshake_timeout(
+            InletProxyType::SOCKS5,
+            String::new(),
+            output,
+            SessionCommonInfo::from_method_name(true, false, String::new()),
+            Arc::new(InletDataEx::new(String::new(), String::new())),
+            Duration::from_millis(5),
+        );
+        let deadline = context.read_deadline().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        assert_eq!(context.read_deadline(), Some(deadline));
+        assert!(deadline <= Instant::now());
+        context.complete_handshake();
+        assert_eq!(context.read_deadline(), None);
     }
 }
 

@@ -10,6 +10,24 @@ use actix_web::{error, Error, HttpMessage, HttpRequest, HttpResponse, Responder}
 use chrono::Utc;
 use sea_orm::ActiveValue::Set;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, NotSet, QueryFilter};
+use std::net::{IpAddr, SocketAddr};
+
+fn login_ip_addr(request: &HttpRequest, trusted_proxies: &[IpAddr]) -> String {
+    let Some(peer) = request.peer_addr() else {
+        return "unknown".to_owned();
+    };
+    if trusted_proxies.contains(&peer.ip()) {
+        if let Some(addr) = request.connection_info().realip_remote_addr() {
+            if let Ok(ip) = addr.parse::<IpAddr>() {
+                return ip.to_string();
+            }
+            if let Ok(socket) = addr.parse::<SocketAddr>() {
+                return socket.ip().to_string();
+            }
+        }
+    }
+    peer.ip().to_string()
+}
 
 /// 向 login_history 插入一条 web 登录记录（不阻塞主流程）
 async fn record_web_login(user_id: u32, ip_addr: String, success: u8) {
@@ -62,11 +80,7 @@ pub(super) async fn login(
 ) -> actix_web::Result<HttpResponse, Error> {
     let req = serde_json::from_str::<proto::LoginReq>(&body)?;
 
-    let ip_addr = request
-        .connection_info()
-        .realip_remote_addr()
-        .unwrap_or("")
-        .to_owned();
+    let ip_addr = login_ip_addr(&request, &GLOBAL_CONFIG.web_trusted_proxies);
 
     // 登录限速：同一 IP+用户名短时间内失败过多则锁定，抵御在线爆破
     let rl_key = format!("{ip_addr}|{}", req.username);
@@ -149,4 +163,40 @@ pub(super) async fn login(
         user_id: None,
         username: None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::test::TestRequest;
+
+    #[test]
+    fn untrusted_forwarding_headers_cannot_change_login_ip() {
+        let request = TestRequest::default()
+            .peer_addr("192.0.2.1:1234".parse().unwrap())
+            .insert_header(("Forwarded", "for=198.51.100.2"))
+            .insert_header(("X-Forwarded-For", "203.0.113.3"))
+            .to_http_request();
+        assert_eq!(login_ip_addr(&request, &[]), "192.0.2.1");
+        assert_eq!(
+            login_ip_addr(&request, &["127.0.0.1".parse().unwrap()]),
+            "192.0.2.1"
+        );
+        assert_eq!(
+            login_ip_addr(&request, &["192.0.2.1".parse().unwrap()]),
+            "198.51.100.2"
+        );
+    }
+
+    #[test]
+    fn invalid_proxy_address_falls_back_to_peer_ip() {
+        let request = TestRequest::default()
+            .peer_addr("127.0.0.1:1234".parse().unwrap())
+            .insert_header(("X-Forwarded-For", "arbitrary-client-key"))
+            .to_http_request();
+        assert_eq!(
+            login_ip_addr(&request, &["127.0.0.1".parse().unwrap()]),
+            "127.0.0.1"
+        );
+    }
 }

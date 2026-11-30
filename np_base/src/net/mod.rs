@@ -38,4 +38,5 @@ pub enum WriterMessage {
     Send(Bytes, bool),
     SendTo(Bytes, SocketAddr),
     SendAndThen(Bytes, SendMessageFuncType),
+    SendToAndThen(Bytes, SocketAddr, SendMessageFuncType),
 }

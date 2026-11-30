@@ -400,6 +400,18 @@ impl Player {
         !self.forward_connections.is_empty()
     }
 
+    pub fn clear_tunnel_sessions(&mut self, tunnel_id: u32) {
+        let sessions: Vec<_> = self
+            .forward_session_routes
+            .keys()
+            .filter(|key| key.tunnel_id == tunnel_id)
+            .copied()
+            .collect();
+        for session in sessions {
+            self.unbind_forward_session(session);
+        }
+    }
+
     /// 会话已经绑定到这条转发连接时，只刷新活跃时间。
     pub fn touch_forward_session(&self, session_id: ProxySessionKey, connection_id: u64) -> bool {
         if self.forward_session_routes.get(&session_id).copied() != Some(connection_id) {
@@ -506,8 +518,11 @@ impl Player {
     #[inline]
     #[allow(dead_code)]
     pub fn send_response(&self, serial: i32, message: &MessageType) -> anyhow::Result<()> {
-        assert!(serial < 0);
-        package_and_send_message(&self.tx, -serial, message, true)
+        anyhow::ensure!(serial < 0, "invalid request serial");
+        let response_serial = serial
+            .checked_neg()
+            .ok_or_else(|| anyhow::anyhow!("invalid request serial"))?;
+        package_and_send_message(&self.tx, response_serial, message, true)
     }
 
     // #[inline]
@@ -678,6 +693,42 @@ mod tests {
         player
             .add_forward_connection(connection_id, 100 + connection_id as u32, tx, &addr)
             .unwrap();
+    }
+
+    #[test]
+    fn clearing_tunnel_routes_releases_only_its_forward_sessions() {
+        let mut player = online_player(2, 60);
+        add_forward_connection(&mut player, 1);
+        for (tunnel_id, session_id) in [(10, 1), (10, 2), (11, 1)] {
+            player.bind_forward_session(
+                ProxySessionKey {
+                    tunnel_id,
+                    session_id,
+                },
+                1,
+            );
+        }
+        assert_eq!(player.forward_connections[&1].active_sessions, 3);
+        player.clear_tunnel_sessions(10);
+        assert_eq!(player.forward_connections[&1].active_sessions, 1);
+        assert_eq!(player.forward_session_routes.len(), 1);
+        assert_eq!(
+            player
+                .forward_session_routes
+                .keys()
+                .next()
+                .unwrap()
+                .tunnel_id,
+            11
+        );
+    }
+
+    #[test]
+    fn invalid_response_serials_return_errors() {
+        let player = online_player(0, 0);
+        for serial in [0, 1, i32::MIN] {
+            assert!(player.send_response(serial, &MessageType::None).is_err());
+        }
     }
 
     #[test]

@@ -260,7 +260,7 @@ def run_stress(args: argparse.Namespace) -> None:
             stdout=client_log_file, stderr=subprocess.STDOUT, text=True,
         )
         try:
-            if not _wait_for_log(client_log, "Login successful", 15):
+            if not _wait_for_log(client_log, "login successful", 15):
                 raise RuntimeError("client did not login")
 
             # Wait for inlet to start listening

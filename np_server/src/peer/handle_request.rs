@@ -118,7 +118,41 @@ impl Peer {
                 transport_idle_timeout_secs
             );
 
-            // 记录登录历史
+            // The cached authentication above is only an early rejection. Re-read
+            // credentials and enabled status while holding the same per-account
+            // lock used by password/status/deletion updates, through session bind.
+            let Some(login_guard) = GLOBAL_MANAGER.player_manager.login_commit_guard().await else {
+                return Ok(MessageType::GenericError(generic::Error {
+                    number: -4,
+                    message: "server is shutting down".into(),
+                }));
+            };
+            let account_guard = GLOBAL_MANAGER.player_manager.account_lock(user.id).await;
+            match check_login_eligibility(
+                GLOBAL_DB_POOL.get().unwrap(),
+                user.id,
+                &username,
+                &password,
+            )
+            .await?
+            {
+                LoginEligibility::CredentialsInvalid => {
+                    crate::web::rate_limit::record_failure(&rl_key);
+                    return Ok(MessageType::GenericError(generic::Error {
+                        number: -2,
+                        message: "Incorrect username or password".into(),
+                    }));
+                }
+                LoginEligibility::Disabled => {
+                    return Ok(MessageType::GenericError(generic::Error {
+                        number: -3,
+                        message: "User has been disabled".into(),
+                    }));
+                }
+                LoginEligibility::Enabled => {}
+            }
+
+            // Record history only after final database eligibility is confirmed.
             let db = GLOBAL_DB_POOL.get().unwrap();
             let login_record = login_history::ActiveModel {
                 id: NotSet,
@@ -160,6 +194,8 @@ impl Peer {
             };
 
             self.login_record_id = record_id;
+            drop(account_guard);
+            drop(login_guard);
             trace!(
                 "login recorded, user_id:{}, record_id:{}",
                 user.id,
@@ -289,6 +325,34 @@ impl Peer {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoginEligibility {
+    CredentialsInvalid,
+    Disabled,
+    Enabled,
+}
+
+async fn check_login_eligibility(
+    db: &sea_orm::DatabaseConnection,
+    user_id: u32,
+    username: &str,
+    password: &str,
+) -> anyhow::Result<LoginEligibility> {
+    let Some(current_user) = User::find_by_id(user_id).one(db).await? else {
+        return Ok(LoginEligibility::CredentialsInvalid);
+    };
+    if current_user.username != username
+        || !crate::utils::password::verify_password(password, &current_user.password)
+    {
+        return Ok(LoginEligibility::CredentialsInvalid);
+    }
+    Ok(if current_user.enabled == 1 {
+        LoginEligibility::Enabled
+    } else {
+        LoginEligibility::Disabled
+    })
+}
+
 fn negotiate_transport_max_connections(client_requested: u32, server_limit: u32) -> u32 {
     if client_requested == 0 || server_limit == 0 {
         0
@@ -310,6 +374,69 @@ fn negotiate_transport_idle_timeout_secs(client_requested: u32, server_value: u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::global::manager::player::PlayerManager;
+    use sea_orm::ActiveValue::Set;
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, ConnectionTrait, Database, DbBackend, EntityTrait,
+        QueryFilter, Schema, Statement,
+    };
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn login_waiting_for_account_lock_observes_disable_before_binding() {
+        let db = Database::connect("sqlite::memory:").await.unwrap();
+        let schema = Schema::new(DbBackend::Sqlite)
+            .create_table_from_entity(user::Entity)
+            .to_owned();
+        db.execute(Statement::from_string(
+            DbBackend::Sqlite,
+            schema.to_string(sea_orm::sea_query::SqliteQueryBuilder),
+        ))
+        .await
+        .unwrap();
+        let password_hash = crate::utils::password::hash_password("secret123").unwrap();
+        user::ActiveModel {
+            id: Set(73),
+            username: Set("race_user".into()),
+            password: Set(password_hash),
+            create_time: Set(Utc::now().naive_utc()),
+            enabled: Set(1),
+            web_access: Set(0),
+            total_bytes_in: Set(0),
+            total_bytes_out: Set(0),
+        }
+        .insert(&db)
+        .await
+        .unwrap();
+
+        let manager = Arc::new(PlayerManager::new());
+        let disable_guard = manager.account_lock(73).await;
+        let login_manager = manager.clone();
+        let login_db = db.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let login = tokio::spawn(async move {
+            started_tx.send(()).unwrap();
+            let _account_guard = login_manager.account_lock(73).await;
+            let eligibility =
+                check_login_eligibility(&login_db, 73, "race_user", "secret123").await?;
+            Ok::<bool, anyhow::Error>(eligibility == LoginEligibility::Enabled)
+        });
+
+        // The login is blocked on the production account lock. Disable the DB
+        // account before release, then prove the production eligibility check
+        // rejects it instead of taking the binding branch.
+        started_rx.await.unwrap();
+        let disabled = User::update_many()
+            .col_expr(user::Column::Enabled, sea_orm::sea_query::Expr::value(0_u8))
+            .filter(user::Column::Id.eq(73))
+            .exec(&db)
+            .await
+            .unwrap();
+        assert_eq!(disabled.rows_affected, 1);
+        drop(disable_guard);
+
+        assert!(!login.await.unwrap().unwrap());
+    }
 
     #[test]
     fn negotiate_transport_max_connections_keeps_legacy_when_either_side_is_zero() {

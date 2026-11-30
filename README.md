@@ -93,11 +93,14 @@ The server reads `config.json` from the current directory by default. Use `-c` t
     "web_tls_key": "./web-key.pem",
     "web_tls_auto_self_signed": false,
     "web_cookie_secure": false,
+    "web_trusted_proxies": [],
     "web_username": "admin",
     "web_password": "admin@1234",
     "transport_max_connections_per_player": 16,
     "transport_idle_timeout_secs": 60,
     "max_inflight_connections": 4096,
+    "authentication_timeout_secs": 15,
+    "frame_timeout_secs": 30,
     "quiet": false,
     "log_dir": "logs"
 }
@@ -119,11 +122,14 @@ The server reads `config.json` from the current directory by default. Use `-c` t
 | `web_tls_key`             | Web dashboard HTTPS private key path                                 | `./web-key.pem`                                                     |
 | `web_tls_auto_self_signed`| Auto-generate a temporary self-signed certificate when cert is empty | `true` / `false`                                                    |
 | `web_cookie_secure`       | Force Secure flag on session cookies; recommended when behind HTTPS reverse proxy | `true` / `false`                                       |
+| `web_trusted_proxies`     | Exact proxy IPs allowed to supply login client IP headers; empty by default | `[]` / `["127.0.0.1", "::1"]`                              |
 | `web_username`            | Web admin username (empty to disable web dashboard)                  | `admin`                                                             |
 | `web_password`            | Web admin password (empty to disable web dashboard)                  | `admin@1234`                                                        |
 | `transport_max_connections_per_player` | Max forward connections/streams per user; `0` = single-connection mode | `0` / `4` / `8`                                              |
 | `transport_idle_timeout_secs` | Forward connection idle timeout (seconds); `0` = never close     | `60`                                                                |
 | `max_inflight_connections`    | Max in-flight listener sessions (TCP/KCP/WS/QUIC/UDP combined); new connections are refused when full; default `4096` if omitted | `4096`                                                              |
+| `authentication_timeout_secs` | Deadline to finish login or transport binding, measured from session start; default `15`, minimum `1` second | `15` |
+| `frame_timeout_secs`     | Deadline to assemble each partial npipe frame; default `30`, minimum `1` second; additional bytes do not refresh it | `30` |
 | `illegal_traffic_forward` | Forward non-npipe traffic to this address (empty to discard)         | `127.0.0.1:80`                                                      |
 | `illegal_traffic_forward_rules` | Traffic forwarding rules array (see detailed explanation below) | See example                                                         |
 | `quiet`                   | Quiet mode, suppress log output                                      | `true` / `false`                                                    |
@@ -138,6 +144,7 @@ The server reads `config.json` from the current directory by default. Use `-c` t
 - **Web dashboard HTTPS**: `web_enable_tls` only controls the web dashboard and is independent of the tunnel service's `enable_tls`; both `web_tls_cert` and `web_tls_key` must be configured when enabled.
 - **Temporary self-signed certificate**: If `web_enable_tls` is `true` but `web_tls_cert` / `web_tls_key` are not configured, set `web_tls_auto_self_signed` to `true` to auto-generate a temporary self-signed certificate. Browsers will show an untrusted certificate warning; recommended only for testing.
 - **HTTPS reverse proxy**: If the browser accesses the dashboard via an HTTPS proxy (e.g., Nginx) while `np_server` communicates with the proxy over HTTP, set `web_cookie_secure` to `true` so session cookies are only sent over HTTPS.
+- **Login client IP**: Rate limiting and login history use the socket peer IP unless that peer is listed in `web_trusted_proxies`. Only list proxies you control, and configure them to overwrite both `Forwarded` and `X-Forwarded-For`; client-supplied values must never pass through unchanged. Client source ports are excluded from rate-limit keys. TLS and WebSocket handshakes also have separate 15-second deadlines.
 - **Disabling web dashboard**: If any of `web_username`, `web_password`, or `web_addr` is empty, the web dashboard is automatically disabled.
 
 #### Non-npipe Traffic Forwarding Rules (`illegal_traffic_forward_rules`)

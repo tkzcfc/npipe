@@ -4,6 +4,7 @@ use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::BufReader;
+use std::net::IpAddr;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct ForwardRuleConfig {
@@ -52,6 +53,9 @@ pub struct Config {
     /// Web 管理后台允许的跨域 Origin 白名单（为空表示仅允许同源）
     #[serde(default)]
     pub web_allowed_origins: Vec<String>,
+    /// 允许提供 Forwarded / X-Forwarded-For 的代理 IP；代理必须覆盖这些头。
+    #[serde(default)]
+    pub web_trusted_proxies: Vec<IpAddr>,
     /// 非法流量转发地址
     #[serde(default = "default_config_empty_string_function")]
     pub illegal_traffic_forward: String,
@@ -73,6 +77,12 @@ pub struct Config {
     /// 监听端同时在途连接上限（TCP/KCP/WS/QUIC/UDP 会话合计）
     #[serde(default = "default_max_inflight_connections")]
     pub max_inflight_connections: usize,
+    /// 完成登录或转发令牌绑定的期限（秒），最小为 1 秒。
+    #[serde(default = "default_authentication_timeout_secs")]
+    pub authentication_timeout_secs: u64,
+    /// 单个 npipe 半包的组包期限（秒），最小为 1 秒。
+    #[serde(default = "default_frame_timeout_secs")]
+    pub frame_timeout_secs: u64,
     #[serde(skip)]
     pub forward_rules: Vec<ForwardRule>,
 }
@@ -97,6 +107,12 @@ fn default_config_transport_idle_timeout_secs_function() -> u32 {
 }
 fn default_max_inflight_connections() -> usize {
     np_base::net::limit::DEFAULT_MAX_INFLIGHT_CONNECTIONS
+}
+pub const fn default_authentication_timeout_secs() -> u64 {
+    15
+}
+pub const fn default_frame_timeout_secs() -> u64 {
+    30
 }
 pub static GLOBAL_CONFIG: Lazy<Config> = Lazy::new(|| {
     let file = match File::open(&GLOBAL_OPTS.config_file) {

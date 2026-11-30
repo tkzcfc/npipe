@@ -25,6 +25,7 @@ enum Status {
 pub struct HttpContext {
     status: Status,
     cache_data: Vec<u8>,
+    pending_data: Vec<u8>,
     write_to_peer_tx: Option<UnboundedSender<WriterMessage>>,
     peer_addr: Option<SocketAddr>,
     ctx_data: Option<Arc<ProxyContextData>>,
@@ -96,6 +97,8 @@ impl ProxyContext for HttpContext {
 
                         if req.method == Some("CONNECT") {
                             self.is_connect_method = true;
+                            self.pending_data
+                                .extend_from_slice(&self.cache_data[head_size..]);
                             let response = format!(
                                 "HTTP/1.1 200 Connection Established\r\nProxy-Agent: npipe/{}\r\n\r\n",
                                 format_httparse_request_version(req.version)
@@ -158,7 +161,15 @@ impl ProxyContext for HttpContext {
                 }
             }
             Status::Invalid => {}
-            Status::Connecting => {}
+            Status::Connecting => {
+                if self.pending_data.len().saturating_add(data.len()) > MAX_HTTP_HANDSHAKE {
+                    self.status = Status::Invalid;
+                    return Err(anyhow!(
+                        "http pending data exceeds {MAX_HTTP_HANDSHAKE} bytes"
+                    ));
+                }
+                self.pending_data.extend_from_slice(&data);
+            }
             Status::Running => {
                 let encoded = ctx_data
                     .common_data
@@ -182,6 +193,7 @@ impl ProxyContext for HttpContext {
             ProxyMessage::O2iConnect(_session_id, success, error_msg) => {
                 if success {
                     self.status = Status::Running;
+                    self.ctx_data.as_ref().unwrap().complete_handshake();
                     if self.is_connect_method {
                         // mem::take: O(1) 转移所有权，不拷贝数据
                         self.write_to_peer_tx
@@ -201,6 +213,25 @@ impl ProxyContext for HttpContext {
                             .encode_data_and_limiting(Bytes::from(std::mem::take(
                                 &mut self.cache_data,
                             )))
+                            .await?;
+                        self.ctx_data
+                            .as_ref()
+                            .unwrap()
+                            .output
+                            .send(ProxyMessage::I2oSendData(
+                                self.ctx_data.as_ref().unwrap().get_session_id(),
+                                data,
+                            ))
+                            .await?;
+                    }
+                    let pending = std::mem::take(&mut self.pending_data);
+                    if !pending.is_empty() {
+                        let data = self
+                            .ctx_data
+                            .as_ref()
+                            .unwrap()
+                            .common_data
+                            .encode_data_and_limiting(Bytes::from(pending))
                             .await?;
                         self.ctx_data
                             .as_ref()
@@ -268,7 +299,13 @@ impl ProxyContext for HttpContext {
     }
 
     fn is_ready_for_read(&self) -> bool {
-        !matches!(self.status, Status::Connecting | Status::Invalid)
+        match &self.status {
+            Status::Invalid => false,
+            // CONNECT may receive tunnel bytes before the upstream connect finishes;
+            // plain HTTP requests instead rely on TCP backpressure until then.
+            Status::Connecting => self.is_connect_method,
+            Status::Free | Status::Running => true,
+        }
     }
 }
 
@@ -277,6 +314,7 @@ impl HttpContext {
         Self {
             status: Status::Free,
             cache_data: Vec::new(),
+            pending_data: Vec::new(),
             write_to_peer_tx: None,
             peer_addr: None,
             ctx_data: None,
@@ -400,6 +438,136 @@ mod auth_tests {
                 credential.as_bytes()
             ));
         }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_tests {
+    use super::*;
+    use crate::proxy::{
+        common::SessionCommonInfo,
+        inlet::{InletDataEx, InletProxyType},
+    };
+    use tokio::sync::mpsc;
+
+    #[tokio::test]
+    async fn connect_tail_is_forwarded_once_after_success_response() {
+        let (output, mut output_rx) = mpsc::channel(8);
+        let ctx = Arc::new(ProxyContextData::new(
+            InletProxyType::HTTP,
+            String::new(),
+            output,
+            SessionCommonInfo::from_method_name(true, false, String::new()),
+            Arc::new(InletDataEx::new(String::new(), String::new())),
+        ));
+        ctx.set_session_id(9);
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        let mut http = HttpContext::new();
+        http.on_start(ctx.clone(), "127.0.0.1:12345".parse().unwrap(), writer)
+            .await
+            .unwrap();
+
+        let mut request =
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n".to_vec();
+        request.extend_from_slice(b"early\0payload");
+        http.on_recv_peer_data(ctx.clone(), Bytes::from(request))
+            .await
+            .unwrap();
+        assert!(http.is_ready_for_read());
+        assert!(matches!(
+            output_rx.recv().await,
+            Some(ProxyMessage::I2oConnect(..))
+        ));
+        http.on_recv_proxy_message(ProxyMessage::O2iConnect(9, true, String::new()))
+            .await
+            .unwrap();
+
+        assert!(
+            matches!(writer_rx.recv().await, Some(WriterMessage::Send(data, true)) if data.starts_with(b"HTTP/1.1 200 Connection Established\r\n"))
+        );
+        assert!(
+            matches!(output_rx.recv().await, Some(ProxyMessage::I2oSendData(9, data)) if data.as_ref() == b"early\0payload")
+        );
+        assert_eq!(ctx.read_deadline(), None);
+
+        http.on_recv_peer_data(ctx, Bytes::from_static(b"later"))
+            .await
+            .unwrap();
+        assert!(
+            matches!(output_rx.recv().await, Some(ProxyMessage::I2oSendData(9, data)) if data.as_ref() == b"later")
+        );
+        assert!(output_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn large_plain_request_body_waits_for_upstream_connect() {
+        const BODY_LEN: usize = 128 * 1024;
+        const INITIAL_BODY_LEN: usize = 4096;
+        const READ_CHUNK: usize = 8192;
+
+        let (output, mut output_rx) = mpsc::channel(32);
+        let ctx = Arc::new(ProxyContextData::new(
+            InletProxyType::HTTP,
+            String::new(),
+            output,
+            SessionCommonInfo::from_method_name(true, false, String::new()),
+            Arc::new(InletDataEx::new(String::new(), String::new())),
+        ));
+        ctx.set_session_id(10);
+        let (writer, _writer_rx) = mpsc::unbounded_channel();
+        let mut http = HttpContext::new();
+        http.on_start(ctx.clone(), "127.0.0.1:12345".parse().unwrap(), writer)
+            .await
+            .unwrap();
+
+        let body: Vec<u8> = (0..BODY_LEN).map(|index| (index % 251) as u8).collect();
+        let mut request = format!(
+            "POST http://example.com/upload HTTP/1.1\r\nHost: example.com\r\nContent-Length: {BODY_LEN}\r\n\r\n"
+        )
+        .into_bytes();
+        request.extend_from_slice(&body[..INITIAL_BODY_LEN]);
+        http.on_recv_peer_data(ctx.clone(), Bytes::from(request))
+            .await
+            .unwrap();
+        assert!(matches!(
+            output_rx.recv().await,
+            Some(ProxyMessage::I2oConnect(..))
+        ));
+
+        // A stalled upstream must stop socket reads rather than accumulating the
+        // request body in the capped pending_data buffer.
+        assert!(!http.is_ready_for_read());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!http.is_ready_for_read());
+        http.on_recv_proxy_message(ProxyMessage::O2iConnect(10, true, String::new()))
+            .await
+            .unwrap();
+        assert!(http.is_ready_for_read());
+
+        let mut forwarded = Vec::with_capacity(BODY_LEN + 128);
+        match output_rx.recv().await {
+            Some(ProxyMessage::I2oSendData(10, data)) => forwarded.extend_from_slice(&data),
+            _ => panic!("expected initial request data"),
+        }
+
+        // Bytes still waiting in the peer socket are read once the connect completes.
+        for chunk in body[INITIAL_BODY_LEN..].chunks(READ_CHUNK) {
+            http.on_recv_peer_data(ctx.clone(), Bytes::copy_from_slice(chunk))
+                .await
+                .unwrap();
+            match output_rx.recv().await {
+                Some(ProxyMessage::I2oSendData(10, data)) => forwarded.extend_from_slice(&data),
+                _ => panic!("expected forwarded request body"),
+            }
+        }
+
+        let body_start = forwarded
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("forwarded request has complete headers")
+            + 4;
+        assert_eq!(&forwarded[body_start..], body.as_slice());
+        assert!(output_rx.try_recv().is_err());
     }
 }
 

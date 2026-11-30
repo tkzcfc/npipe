@@ -14,6 +14,7 @@ use log::{error, trace};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::select;
 use tokio::sync::mpsc::{Sender, UnboundedReceiver, UnboundedSender};
@@ -120,8 +121,6 @@ impl Inlet {
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = mpsc::channel::<ProxyMessage>(1000);
 
-        self.input = Some(input_tx);
-
         let session_info_map = self.session_info_map.clone();
         let inlet_proxy_type_cloned = inlet_proxy_type.clone();
         let data_ex = Arc::new(data_ex);
@@ -142,11 +141,12 @@ impl Inlet {
         let session_info_map = self.session_info_map.clone();
         let is_running = self.is_running.clone();
         let stopped_notify = self.stopped_notify.clone();
-        is_running.store(true, Ordering::Relaxed);
 
         match inlet_proxy_type_cloned {
             InletProxyType::TCP | InletProxyType::SOCKS5 | InletProxyType::HTTP => {
                 let listener = TcpListener::bind(&listen_addr).await?;
+                self.input = Some(input_tx.clone());
+                is_running.store(true, Ordering::Relaxed);
 
                 tokio::spawn(async move {
                     let server_task = tcp_server::Builder::new(create_session_delegate_func)
@@ -172,6 +172,8 @@ impl Inlet {
             }
             InletProxyType::UDP => {
                 let socket = UdpSocket::bind(&listen_addr).await?;
+                self.input = Some(input_tx.clone());
+                is_running.store(true, Ordering::Relaxed);
 
                 tokio::spawn(async move {
                     let server_task = udp_server::run_server(
@@ -291,6 +293,7 @@ struct InletSession {
     proxy_ctx: Arc<Mutex<dyn ProxyContext + Send + Sync>>,
     proxy_ctx_data: Arc<ProxyContextData>,
     proxy_message_recv_task_cancel_token: Option<CancellationToken>,
+    write_to_peer_tx: Option<UnboundedSender<WriterMessage>>,
 }
 
 impl InletSession {
@@ -320,6 +323,7 @@ impl InletSession {
                 data_ex,
             )),
             proxy_message_recv_task_cancel_token: None,
+            write_to_peer_tx: None,
         }
     }
 }
@@ -335,6 +339,7 @@ impl SessionDelegate for InletSession {
         trace!("inlet on session({session_id}) start {addr}");
 
         self.proxy_ctx_data.set_session_id(session_id);
+        self.write_to_peer_tx = Some(write_msg_tx.clone());
 
         let (proxy_msg_tx, mut proxy_msg_rx) = mpsc::unbounded_channel::<ProxyMessage>();
 
@@ -376,11 +381,20 @@ impl SessionDelegate for InletSession {
             },
         );
 
-        self.proxy_ctx
+        let start_result = self
+            .proxy_ctx
             .lock()
             .await
             .on_start(self.proxy_ctx_data.clone(), *addr, write_msg_tx)
-            .await?;
+            .await;
+        if let Err(err) = start_result {
+            if let Some(token) = self.proxy_message_recv_task_cancel_token.take() {
+                token.cancel();
+            }
+            self.session_info_map.remove(&session_id);
+            self.write_to_peer_tx = None;
+            return Err(err);
+        }
 
         Ok(())
     }
@@ -412,5 +426,168 @@ impl SessionDelegate for InletSession {
 
     async fn is_ready_for_read(&self) -> bool {
         self.proxy_ctx.lock().await.is_ready_for_read()
+    }
+
+    fn read_deadline(&self) -> Option<Instant> {
+        self.proxy_ctx_data.read_deadline()
+    }
+
+    fn max_additional_read(&self, buffer_len: usize) -> Option<usize> {
+        self.proxy_ctx_data
+            .read_deadline()
+            .map(|_| 64 * 1024usize - buffer_len.min(64 * 1024))
+    }
+
+    async fn on_read_timeout(&mut self, buffer: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        // Proxy-message callbacks complete the handshake while holding this same lock. Keep
+        // it through the deadline check and close enqueue so a timeout cannot race a success
+        // response and close an established stream afterward.
+        let _proxy_ctx = self.proxy_ctx.lock().await;
+        if self.proxy_ctx_data.read_deadline().is_none() {
+            return Ok(());
+        }
+        buffer.clear();
+        if let Some(writer) = &self.write_to_peer_tx {
+            writer.send(WriterMessage::Close)?;
+        }
+        Ok(())
+    }
+
+    async fn on_read_limit(&mut self, buffer: &mut bytes::BytesMut) -> anyhow::Result<()> {
+        self.on_read_timeout(buffer).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    fn output_callback() -> OutputFuncType {
+        Arc::new(|_| Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>)
+    }
+
+    fn test_data() -> InletDataEx {
+        InletDataEx::new(String::new(), String::new())
+    }
+
+    #[tokio::test]
+    async fn failed_bind_leaves_inlet_stopped_and_restartable() {
+        let occupied = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = occupied.local_addr().unwrap().to_string();
+        let mut inlet = Inlet::new(output_callback(), "test".into());
+        assert!(inlet
+            .start(
+                InletProxyType::TCP,
+                address.clone(),
+                String::new(),
+                false,
+                "None".into(),
+                test_data(),
+            )
+            .await
+            .is_err());
+        assert!(!inlet.running());
+        assert!(inlet.input.is_none());
+
+        drop(occupied);
+        inlet
+            .start(
+                InletProxyType::TCP,
+                address,
+                String::new(),
+                false,
+                "None".into(),
+                test_data(),
+            )
+            .await
+            .unwrap();
+        assert!(inlet.running());
+        inlet.stop().await;
+        assert!(!inlet.running());
+    }
+
+    #[tokio::test]
+    async fn proxy_handshake_deadline_is_absolute_and_disarmed_on_completion() {
+        let (output_tx, _output_rx) = mpsc::channel(1);
+        let mut session = InletSession::new(
+            InletProxyType::HTTP,
+            String::new(),
+            Arc::new(DashMap::new()),
+            false,
+            "None".into(),
+            output_tx,
+            Arc::new(test_data()),
+        );
+
+        let deadline = session.read_deadline().unwrap();
+        assert_eq!(session.read_deadline(), Some(deadline));
+        session.proxy_ctx_data.complete_handshake();
+        assert_eq!(session.read_deadline(), None);
+
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        session.write_to_peer_tx = Some(writer);
+        let mut buffered = bytes::BytesMut::from(&b"established-data"[..]);
+        session.on_read_timeout(&mut buffered).await.unwrap();
+        assert_eq!(&buffered[..], b"established-data");
+        assert!(writer_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn read_timeout_waits_for_handshake_completion_before_closing() {
+        let (output_tx, _output_rx) = mpsc::channel(1);
+        let mut session = InletSession::new(
+            InletProxyType::HTTP,
+            String::new(),
+            Arc::new(DashMap::new()),
+            false,
+            "None".into(),
+            output_tx,
+            Arc::new(test_data()),
+        );
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        session.write_to_peer_tx = Some(writer);
+        let mut buffered = bytes::BytesMut::from(&b"established-data"[..]);
+
+        // Hold the proxy-context lock as an in-flight O2iConnect callback would. The timeout
+        // must wait, then observe the completed handshake rather than enqueueing Close.
+        let proxy_ctx = session.proxy_ctx.clone();
+        let context_data = session.proxy_ctx_data.clone();
+        let proxy_ctx_guard = proxy_ctx.lock().await;
+        let timeout_task = tokio::spawn(async move {
+            session.on_read_timeout(&mut buffered).await.unwrap();
+            buffered
+        });
+        tokio::task::yield_now().await;
+        assert!(writer_rx.try_recv().is_err());
+
+        context_data.complete_handshake();
+        drop(proxy_ctx_guard);
+
+        let buffered = timeout_task.await.unwrap();
+        assert_eq!(&buffered[..], b"established-data");
+        assert!(writer_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_closes_incomplete_proxy_session() {
+        let (output_tx, _output_rx) = mpsc::channel(1);
+        let mut session = InletSession::new(
+            InletProxyType::SOCKS5,
+            String::new(),
+            Arc::new(DashMap::new()),
+            false,
+            "None".into(),
+            output_tx,
+            Arc::new(test_data()),
+        );
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        session.write_to_peer_tx = Some(writer);
+        let mut buffered = bytes::BytesMut::from(&b"partial"[..]);
+
+        session.on_read_timeout(&mut buffered).await.unwrap();
+        assert!(buffered.is_empty());
+        assert!(matches!(writer_rx.recv().await, Some(WriterMessage::Close)));
     }
 }

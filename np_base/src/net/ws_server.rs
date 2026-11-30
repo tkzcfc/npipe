@@ -13,6 +13,17 @@ use tokio::select;
 use tokio::sync::{broadcast, mpsc};
 use tokio_rustls::TlsAcceptor;
 
+async fn accept_websocket<S>(stream: S) -> anyhow::Result<tokio_tungstenite::WebSocketStream<S>>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    Ok(tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::accept_async(stream),
+    )
+    .await??)
+}
+
 pub type StreamInitCallbackType = Arc<
     dyn Fn(TcpStream) -> Pin<Box<dyn Future<Output = anyhow::Result<TcpStream>> + Send>>
         + Send
@@ -65,7 +76,7 @@ impl Server {
 
                 if let Some(tls_acceptor) = tls_acceptor {
                     match tls::try_tls(stream, tls_acceptor).await {
-                        Ok(stream) => match tokio_tungstenite::accept_async(stream).await {
+                        Ok(stream) => match accept_websocket(stream).await {
                             Ok(stream) => {
                                 net_session::run(
                                     net_session::create_session_id(),
@@ -85,7 +96,7 @@ impl Server {
                         }
                     }
                 } else {
-                    match tokio_tungstenite::accept_async(stream).await {
+                    match accept_websocket(stream).await {
                         Ok(stream) => {
                             net_session::run(
                                 net_session::create_session_id(),

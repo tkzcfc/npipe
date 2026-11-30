@@ -64,6 +64,11 @@ pub fn proxy_message_2_pb(proxy_message: ProxyMessage, tunnel_id: u32) -> Messag
 pub fn pb_2_proxy_message(message: MessageType) -> Option<(ProxyMessage, u32)> {
     match message {
         MessageType::GenericI2oConnect(msg) => {
+            // Do not narrow an untrusted u32 to u8: values such as 256 would
+            // otherwise alias the valid TCP tunnel type (0).
+            if !matches!(msg.tunnel_type, 0..=3) {
+                return None;
+            }
             let tunnel_id = msg.tunnel_id;
             Some((msg.into(), tunnel_id))
         }
@@ -176,6 +181,9 @@ pub fn pb_proxy_is_disconnect(message: &MessageType) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::pb_2_proxy_message;
+    use crate::generic;
+    use crate::message_map::MessageType;
     use prost::Message;
 
     #[derive(Clone, PartialEq, Message)]
@@ -221,13 +229,47 @@ mod tests {
         assert!(matches!(decode_message(id, &bytes).unwrap(),
             MessageType::GenericTransportClosedNtf(msg) if msg.connection_id == 123 && msg.reason == "idle"));
     }
+
+    #[test]
+    fn i2o_connect_conversion_rejects_unknown_and_out_of_range_types() {
+        for tunnel_type in [4, 255, 256, u32::MAX] {
+            let message = MessageType::GenericI2oConnect(generic::I2oConnect {
+                tunnel_type,
+                ..Default::default()
+            });
+            assert!(pb_2_proxy_message(message).is_none(), "type {tunnel_type}");
+        }
+
+        for tunnel_type in 0..=3 {
+            let message = MessageType::GenericI2oConnect(generic::I2oConnect {
+                tunnel_type,
+                ..Default::default()
+            });
+            assert!(pb_2_proxy_message(message).is_some(), "type {tunnel_type}");
+        }
+    }
+
+    #[test]
+    fn infallible_i2o_connect_conversion_uses_unknown_sentinel_for_invalid_types() {
+        for tunnel_type in [4, 256, u32::MAX] {
+            let proxy_message = generic::I2oConnect {
+                tunnel_type,
+                ..Default::default()
+            }
+            .into();
+            assert!(matches!(proxy_message, np_base::proxy::ProxyMessage::I2oConnect(_, 255, ..)));
+        }
+    }
 }
 
 impl From<generic::I2oConnect> for ProxyMessage {
     fn from(msg: generic::I2oConnect) -> Self {
+        // `From` cannot report an error, so preserve invalidity with the
+        // UNKNOWN sentinel rather than allowing truncation to a valid type.
+        let tunnel_type = u8::try_from(msg.tunnel_type).ok().filter(|tunnel_type| *tunnel_type <= 3).unwrap_or(u8::MAX);
         ProxyMessage::I2oConnect(
             msg.session_id,
-            msg.tunnel_type as u8,
+            tunnel_type,
             msg.is_tcp,
             msg.is_compressed,
             msg.addr,

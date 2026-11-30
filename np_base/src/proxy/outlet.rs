@@ -25,6 +25,8 @@ use tokio_util::sync::CancellationToken;
 struct SessionInfo {
     sender: InputSenderType,
     common_info: SessionCommonInfo,
+    tunnel_type: InletProxyType,
+    is_tcp: bool,
 }
 
 type SessionInfoMap = Arc<DashMap<u32, SessionInfo>>;
@@ -49,6 +51,7 @@ pub struct Outlet {
     session_info_map: SessionInfoMap,
     pending_connections: PendingConnections,
     description: String,
+    policy: Option<OutletPolicy>,
     notify_shutdown: RwLock<Option<broadcast::Sender<()>>>,
     receiver_shutdown: broadcast::Receiver<()>,
     output: mpsc::Sender<ProxyMessage>,
@@ -61,8 +64,95 @@ pub struct Outlet {
     connect_permits: Arc<Semaphore>,
 }
 
+/// Immutable settings used to validate connect requests at the outlet boundary.
+pub struct OutletPolicy {
+    tunnel_type: InletProxyType,
+    endpoint: String,
+    is_compressed: bool,
+    encryption_method: String,
+}
+
+impl OutletPolicy {
+    pub fn new(
+        tunnel_type: InletProxyType,
+        endpoint: String,
+        is_compressed: bool,
+        encryption_method: String,
+    ) -> Self {
+        Self {
+            tunnel_type,
+            endpoint,
+            is_compressed,
+            encryption_method,
+        }
+    }
+
+    fn validate_connect(
+        &self,
+        tunnel_type: &InletProxyType,
+        is_tcp: bool,
+        is_compressed: bool,
+        addr: &str,
+        encryption_method: &str,
+    ) -> anyhow::Result<()> {
+        if self.tunnel_type.to_u8() != tunnel_type.to_u8() {
+            return Err(anyhow!("tunnel type does not match configured tunnel"));
+        }
+        if self.is_compressed != is_compressed {
+            return Err(anyhow!(
+                "compression setting does not match configured tunnel"
+            ));
+        }
+        if get_method(&self.encryption_method).to_string()
+            != get_method(encryption_method).to_string()
+        {
+            return Err(anyhow!(
+                "encryption method does not match configured tunnel"
+            ));
+        }
+
+        match tunnel_type {
+            InletProxyType::TCP if !is_tcp => {
+                return Err(anyhow!("TCP tunnel requested as UDP"));
+            }
+            InletProxyType::UDP if is_tcp => {
+                return Err(anyhow!("UDP tunnel requested as TCP"));
+            }
+            InletProxyType::HTTP if !is_tcp => {
+                return Err(anyhow!("HTTP tunnel requested as UDP"));
+            }
+            InletProxyType::UNKNOWN => return Err(anyhow!("unknown tunnel type")),
+            _ => {}
+        }
+
+        // HTTP and SOCKS intentionally select their destination per request.
+        // Fixed TCP/UDP tunnels must retain the exact configured endpoint.
+        if matches!(tunnel_type, InletProxyType::TCP | InletProxyType::UDP) && addr != self.endpoint
+        {
+            return Err(anyhow!("destination does not match configured endpoint"));
+        }
+        Ok(())
+    }
+}
+
 impl Outlet {
     pub fn new(on_output_callback: OutputFuncType, description: String) -> Arc<Self> {
+        Self::build(on_output_callback, description, None)
+    }
+
+    pub fn new_with_policy(
+        on_output_callback: OutputFuncType,
+        description: String,
+        policy: OutletPolicy,
+    ) -> Arc<Self> {
+        Self::build(on_output_callback, description, Some(policy))
+    }
+
+    fn build(
+        on_output_callback: OutputFuncType,
+        description: String,
+        policy: Option<OutletPolicy>,
+    ) -> Arc<Self> {
         let (notify_shutdown, mut receiver_shutdown) = broadcast::channel::<()>(1);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = mpsc::channel::<ProxyMessage>(1000);
@@ -71,6 +161,7 @@ impl Outlet {
             session_info_map: Arc::new(DashMap::new()),
             pending_connections: Arc::new(DashMap::new()),
             description,
+            policy,
             notify_shutdown: RwLock::new(Some(notify_shutdown)),
             receiver_shutdown: receiver_shutdown.resubscribe(),
             output: output_tx,
@@ -157,6 +248,32 @@ impl Outlet {
                     "I2oConnect: session_id:{session_id}, addr:{addr}, tunnel_type:{tunnel_type}"
                 );
 
+                let tunnel_type = InletProxyType::from_u32(tunnel_type as u32);
+                let validation = if matches!(&tunnel_type, InletProxyType::UNKNOWN) {
+                    Err(anyhow!("unknown tunnel type"))
+                } else if let Some(policy) = &self.policy {
+                    policy.validate_connect(
+                        &tunnel_type,
+                        is_tcp,
+                        is_compressed,
+                        &addr,
+                        &encryption_method,
+                    )
+                } else {
+                    Ok(())
+                };
+                if let Err(err) = validation {
+                    let _ = self
+                        .output
+                        .send(ProxyMessage::O2iConnect(
+                            session_id,
+                            false,
+                            format!("invalid connection request: {err}"),
+                        ))
+                        .await;
+                    return Ok(());
+                }
+
                 let session_info_map = self.session_info_map.clone();
                 let shutdown_receiver = self.receiver_shutdown.resubscribe();
                 let output = self.output.clone();
@@ -192,7 +309,7 @@ impl Outlet {
                     let connection = Self::on_i2o_connect(
                         session_info_map,
                         session_id,
-                        InletProxyType::from_u32(tunnel_type as u32),
+                        tunnel_type,
                         is_tcp,
                         is_compressed,
                         addr.clone(),
@@ -259,16 +376,22 @@ impl Outlet {
 
     async fn on_i2o_send_data(&self, session_id: u32, data: Bytes) -> anyhow::Result<()> {
         // 从 DashMap 取出需要的字段后立即 drop ref，避免跨 await 持有 shard 锁
-        let (decoded, data_len, sender) = {
-            if let Some(session) = self.session_info_map.get(&session_id) {
-                let data_len = data.len();
-                let decoded = session.common_info.decode_data(data)?;
-                let sender = session.sender.clone();
-                (decoded, data_len, sender)
-            } else {
-                return Ok(());
+        let data_len = data.len();
+        let session = self
+            .session_info_map
+            .get(&session_id)
+            .map(|session| (session.sender.clone(), session.common_info.clone()));
+        let Some((sender, common_info)) = session else {
+            self.ack_send_failure(session_id, data_len).await;
+            return Ok(());
+        };
+        let decoded = match common_info.decode_data(data) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                self.ack_send_failure(session_id, data_len).await;
+                let _ = sender.send(WriterMessage::Close);
+                return Err(err);
             }
-            // DashMap Ref 在这里自动 drop
         };
 
         let output = self.output.clone();
@@ -281,7 +404,11 @@ impl Outlet {
             })
         });
 
-        sender.send(WriterMessage::SendAndThen(decoded, callback))?;
+        if let Err(err) = sender.send(WriterMessage::SendAndThen(decoded, callback)) {
+            self.ack_send_failure(session_id, data_len).await;
+            let _ = sender.send(WriterMessage::Close);
+            return Err(anyhow!("failed to enqueue outbound data: {err}"));
+        }
         Ok(())
     }
 
@@ -291,25 +418,66 @@ impl Outlet {
         data: Bytes,
         target_addr: String,
     ) -> anyhow::Result<()> {
-        let (decoded, data_len, sender) = {
-            if let Some(session) = self.session_info_map.get(&session_id) {
-                let data_len = data.len();
-                let decoded = session.common_info.decode_data(data)?;
-                let sender = session.sender.clone();
-                (decoded, data_len, sender)
-            } else {
-                return Ok(());
+        let data_len = data.len();
+        let session = self.session_info_map.get(&session_id).map(|session| {
+            (
+                session.sender.clone(),
+                session.common_info.clone(),
+                session.tunnel_type.is_socks5() && !session.is_tcp,
+            )
+        });
+        let Some((sender, common_info, send_to_is_allowed)) = session else {
+            self.ack_send_failure(session_id, data_len).await;
+            return Ok(());
+        };
+        if !send_to_is_allowed {
+            self.ack_send_failure(session_id, data_len).await;
+            let _ = sender.send(WriterMessage::Close);
+            return Err(anyhow!("SendTo is only allowed for SOCKS UDP sessions"));
+        }
+        let decoded = match common_info.decode_data(data) {
+            Ok(decoded) => decoded,
+            Err(err) => {
+                self.ack_send_failure(session_id, data_len).await;
+                let _ = sender.send(WriterMessage::Close);
+                return Err(err);
             }
         };
 
-        let target_addr = common::parse_addr(&target_addr).await?;
-        sender.send(WriterMessage::SendTo(decoded, target_addr))?;
+        let target_addr = match common::parse_addr(&target_addr).await {
+            Ok(target_addr) => target_addr,
+            Err(err) => {
+                self.ack_send_failure(session_id, data_len).await;
+                let _ = sender.send(WriterMessage::Close);
+                return Err(err);
+            }
+        };
+        let output = self.output.clone();
+        let callback: SendMessageFuncType = Box::new(move || {
+            let output = output.clone();
+            Box::pin(async move {
+                let _ = output
+                    .send(ProxyMessage::O2iSendDataResult(session_id, data_len))
+                    .await;
+            })
+        });
+        if let Err(err) = sender.send(WriterMessage::SendToAndThen(decoded, target_addr, callback))
+        {
+            self.ack_send_failure(session_id, data_len).await;
+            let _ = sender.send(WriterMessage::Close);
+            return Err(anyhow!("failed to enqueue UDP data: {err}"));
+        }
+        Ok(())
+    }
 
-        let _ = self
+    async fn ack_send_failure(&self, session_id: u32, data_len: usize) {
+        if let Err(err) = self
             .output
             .send(ProxyMessage::O2iSendDataResult(session_id, data_len))
-            .await;
-        Ok(())
+            .await
+        {
+            error!("failed to release flow permit for session {session_id}: {err}");
+        }
     }
 
     async fn on_i2o_disconnect(&self, session_id: u32) -> anyhow::Result<()> {
@@ -369,7 +537,7 @@ impl Outlet {
         let common_info =
             SessionCommonInfo::new(false, is_compressed, encryption_method, encryption_key);
 
-        let connect_with_tcp = match tunnel_type {
+        let connect_with_tcp = match &tunnel_type {
             InletProxyType::UDP => false,
             InletProxyType::SOCKS5 => {
                 if !is_tcp {
@@ -399,6 +567,7 @@ impl Outlet {
                         common_info,
                         output,
                         tunnel_type,
+                        connect_with_tcp,
                         session_count,
                         all_sessions_closed,
                         connect_permit,
@@ -431,6 +600,7 @@ impl Outlet {
                         common_info,
                         output,
                         tunnel_type,
+                        connect_with_tcp,
                         session_count,
                         all_sessions_closed,
                         connect_permit,
@@ -456,10 +626,13 @@ struct OutletSession {
     common_data: SessionCommonInfo,
     output: mpsc::Sender<ProxyMessage>,
     tunnel_type: InletProxyType,
+    is_tcp: bool,
     session_count: Arc<AtomicUsize>,
     all_sessions_closed: Arc<Notify>,
     _connect_permit: OwnedSemaphorePermit,
     pending: Option<PendingConnection>,
+    session_registered: bool,
+    session_counted: bool,
 }
 
 impl OutletSession {
@@ -468,6 +641,7 @@ impl OutletSession {
         common_data: SessionCommonInfo,
         output: mpsc::Sender<ProxyMessage>,
         tunnel_type: InletProxyType,
+        is_tcp: bool,
         session_count: Arc<AtomicUsize>,
         all_sessions_closed: Arc<Notify>,
         connect_permit: OwnedSemaphorePermit,
@@ -479,10 +653,13 @@ impl OutletSession {
             common_data,
             output,
             tunnel_type,
+            is_tcp,
             session_count,
             all_sessions_closed,
             _connect_permit: connect_permit,
             pending: Some(pending),
+            session_registered: false,
+            session_counted: false,
         }
     }
 }
@@ -512,10 +689,13 @@ impl SessionDelegate for OutletSession {
             SessionInfo {
                 sender: tx,
                 common_info: self.common_data.clone(),
+                tunnel_type: self.tunnel_type.clone(),
+                is_tcp: self.is_tcp,
             },
         );
+        self.session_registered = true;
 
-        // 先发送成功通知再计数；若发送失败则 net_session::run 不会调用 on_session_close，
+        // 先发送成功通知再计数；若发送失败，计数尚未增加。
         // 提前计数会导致 session_count 永久偏高，使 stop() 等满超时。
         let result = select! {
             biased;
@@ -527,6 +707,7 @@ impl SessionDelegate for OutletSession {
         self.pending.take();
         if let Err(err) = result {
             self.session_info_map.remove(&session_id);
+            self.session_registered = false;
             let _ = self
                 .output
                 .send(ProxyMessage::O2iDisconnect(session_id))
@@ -535,21 +716,28 @@ impl SessionDelegate for OutletSession {
         } else {
             // 只有成功时才增加计数，与 on_session_close 的 fetch_sub 对称
             self.session_count.fetch_add(1, Ordering::AcqRel);
+            self.session_counted = true;
             Ok(())
         }
     }
 
     async fn on_session_close(&mut self) -> anyhow::Result<()> {
         trace!("outlet on session({}) close", self.session_id);
-        self.session_info_map.remove(&self.session_id);
-        let _ = self
-            .output
-            .send(ProxyMessage::O2iDisconnect(self.session_id))
-            .await;
-        // 原子减少计数，为 0 时通知 stop() 等待者
-        let prev = self.session_count.fetch_sub(1, Ordering::AcqRel);
-        if prev == 1 {
-            self.all_sessions_closed.notify_waiters();
+        if self.session_registered {
+            self.session_info_map.remove(&self.session_id);
+            let _ = self
+                .output
+                .send(ProxyMessage::O2iDisconnect(self.session_id))
+                .await;
+            self.session_registered = false;
+        }
+        if self.session_counted {
+            // 原子减少计数，为 0 时通知 stop() 等待者
+            let prev = self.session_count.fetch_sub(1, Ordering::AcqRel);
+            self.session_counted = false;
+            if prev == 1 {
+                self.all_sessions_closed.notify_waiters();
+            }
         }
         Ok(())
     }
@@ -666,6 +854,7 @@ mod cancellation_tests {
             SessionCommonInfo::from_method_name(false, false, String::new()),
             output,
             InletProxyType::TCP,
+            true,
             count.clone(),
             Arc::new(Notify::new()),
             permits.clone().acquire_owned().await.unwrap(),
@@ -694,5 +883,453 @@ mod cancellation_tests {
         assert!(pending_connections.is_empty());
         assert_eq!(count.load(Ordering::Acquire), 0);
         assert_eq!(permits.available_permits(), 1);
+    }
+}
+
+#[cfg(test)]
+mod policy_and_udp_tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    fn output_to_channel() -> (OutputFuncType, mpsc::UnboundedReceiver<ProxyMessage>) {
+        let (output, received) = mpsc::unbounded_channel();
+        let callback: OutputFuncType = Arc::new(move |message| {
+            let output = output.clone();
+            Box::pin(async move {
+                let _ = output.send(message);
+            })
+        });
+        (callback, received)
+    }
+
+    #[tokio::test]
+    async fn fixed_tcp_and_udp_policy_rejects_forged_endpoints_without_allocating_sessions() {
+        for (tunnel_type, is_tcp) in [(InletProxyType::TCP, true), (InletProxyType::UDP, false)] {
+            let endpoint = "127.0.0.1:12345".to_string();
+            let (callback, mut received) = output_to_channel();
+            let outlet = Outlet::new_with_policy(
+                callback,
+                "fixed endpoint policy test".into(),
+                OutletPolicy::new(tunnel_type.clone(), endpoint, false, "None".to_string()),
+            );
+
+            outlet
+                .input_internal(ProxyMessage::I2oConnect(
+                    17,
+                    tunnel_type.to_u8(),
+                    is_tcp,
+                    false,
+                    "127.0.0.1:12346".into(),
+                    "None".into(),
+                    BASE64_STANDARD.encode(b"None"),
+                    "127.0.0.1:54321".into(),
+                ))
+                .await
+                .unwrap();
+
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(1), received.recv())
+                    .await
+                    .unwrap(),
+                Some(ProxyMessage::O2iConnect(17, false, _))
+            ));
+            assert!(outlet.pending_connections.is_empty());
+            assert!(outlet.session_info_map.is_empty());
+            assert_eq!(outlet.session_count.load(Ordering::Acquire), 0);
+            assert_eq!(
+                outlet.connect_permits.available_permits(),
+                MAX_OUTLET_CONNECTIONS
+            );
+            outlet.stop().await;
+        }
+    }
+
+    #[test]
+    fn dynamic_http_and_socks_targets_remain_allowed_by_policy() {
+        for (tunnel_type, is_tcp) in [
+            (InletProxyType::HTTP, true),
+            (InletProxyType::SOCKS5, true),
+            (InletProxyType::SOCKS5, false),
+        ] {
+            let policy = OutletPolicy::new(
+                tunnel_type.clone(),
+                "configured-but-dynamic.example:80".into(),
+                true,
+                "Xor".into(),
+            );
+            assert!(policy
+                .validate_connect(
+                    &tunnel_type,
+                    is_tcp,
+                    true,
+                    "dynamic-target.example:443",
+                    "Xor",
+                )
+                .is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn tcp_send_to_is_rejected_and_the_live_session_is_cleaned_up() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = listener.local_addr().unwrap().to_string();
+        let (callback, mut received) = output_to_channel();
+        let outlet = Outlet::new_with_policy(
+            callback,
+            "TCP send-to rejection test".into(),
+            OutletPolicy::new(InletProxyType::TCP, endpoint.clone(), false, "None".into()),
+        );
+
+        outlet
+            .input_internal(ProxyMessage::I2oConnect(
+                29,
+                InletProxyType::TCP.to_u8(),
+                true,
+                false,
+                endpoint,
+                "None".into(),
+                BASE64_STANDARD.encode(b"None"),
+                "127.0.0.1:54321".into(),
+            ))
+            .await
+            .unwrap();
+        let (_stream, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iConnect(29, true, _))
+        ));
+        assert_eq!(outlet.session_count.load(Ordering::Acquire), 1);
+
+        let _ = outlet
+            .input_internal(ProxyMessage::I2oSendToData(
+                29,
+                Bytes::from_static(b"must not be routed"),
+                "127.0.0.1:9".into(),
+            ))
+            .await;
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iSendDataResult(29, _))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iDisconnect(29))
+        ));
+        assert!(outlet.session_info_map.is_empty());
+        assert_eq!(outlet.session_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            outlet.connect_permits.available_permits(),
+            MAX_OUTLET_CONNECTIONS
+        );
+        outlet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn socks_udp_target_resolution_failure_closes_association_and_releases_connection_permit()
+    {
+        let (callback, mut received) = output_to_channel();
+        let outlet = Outlet::new(callback, "SOCKS UDP DNS failure test".into());
+        outlet
+            .input_internal(ProxyMessage::I2oConnect(
+                31,
+                InletProxyType::SOCKS5.to_u8(),
+                false,
+                false,
+                String::new(),
+                "None".into(),
+                BASE64_STANDARD.encode(b"None"),
+                "127.0.0.1:54321".into(),
+            ))
+            .await
+            .unwrap();
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iConnect(31, true, _))
+        ));
+
+        assert!(outlet
+            .input_internal(ProxyMessage::I2oSendToData(
+                31,
+                Bytes::from_static(b"payload"),
+                "%%% definitely invalid host %%%:53".into(),
+            ))
+            .await
+            .is_err());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iSendDataResult(31, 7))
+        ));
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iDisconnect(31))
+        ));
+        assert!(outlet.session_info_map.is_empty());
+        assert_eq!(outlet.session_count.load(Ordering::Acquire), 0);
+        assert_eq!(
+            outlet.connect_permits.available_permits(),
+            MAX_OUTLET_CONNECTIONS
+        );
+        outlet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn send_to_failure_ack_releases_flow_permits() {
+        let sender_common = SessionCommonInfo::from_method_name(false, false, "None".into());
+        let ack_common = sender_common.clone();
+        let (output_messages, mut received) = mpsc::unbounded_channel();
+        let callback: OutputFuncType = Arc::new(move |message| {
+            let sender_common = ack_common.clone();
+            let output_messages = output_messages.clone();
+            Box::pin(async move {
+                if let ProxyMessage::O2iSendDataResult(_, data_len) = &message {
+                    sender_common.flow_controller.release_read_permit(*data_len);
+                }
+                let _ = output_messages.send(message);
+            })
+        });
+        let outlet = Outlet::new(callback, "SendTo permit release test".into());
+        let outlet_common = SessionCommonInfo::from_method_name(false, false, "None".into());
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        outlet.session_info_map.insert(
+            41,
+            SessionInfo {
+                sender: writer,
+                common_info: outlet_common,
+                tunnel_type: InletProxyType::TCP,
+                is_tcp: true,
+            },
+        );
+
+        let encoded = sender_common
+            .encode_data_and_limiting(Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        assert!(outlet
+            .on_i2o_send_to_data(41, encoded, "127.0.0.1:53".into())
+            .await
+            .is_err());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iSendDataResult(41, 1))
+        ));
+        assert!(matches!(writer_rx.recv().await, Some(WriterMessage::Close)));
+
+        // Without the failure ACK, this request would wait forever for the one
+        // permit consumed by the rejected packet.
+        let refill = tokio::time::timeout(
+            Duration::from_secs(1),
+            sender_common.encode_data_and_limiting(Bytes::from(vec![0; 4 * 1024 * 1024])),
+        )
+        .await
+        .expect("SendTo failure must release the flow permit")
+        .unwrap();
+        assert_eq!(refill.len(), 4 * 1024 * 1024);
+        outlet.session_info_map.remove(&41);
+        outlet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn send_data_enqueue_failure_ack_releases_flow_permits() {
+        let sender_common = SessionCommonInfo::from_method_name(false, false, "None".into());
+        let ack_common = sender_common.clone();
+        let (output_messages, mut received) = mpsc::unbounded_channel();
+        let callback: OutputFuncType = Arc::new(move |message| {
+            let sender_common = ack_common.clone();
+            let output_messages = output_messages.clone();
+            Box::pin(async move {
+                if let ProxyMessage::O2iSendDataResult(_, data_len) = &message {
+                    sender_common.flow_controller.release_read_permit(*data_len);
+                }
+                let _ = output_messages.send(message);
+            })
+        });
+        let outlet = Outlet::new(callback, "SendData enqueue permit release test".into());
+        let outlet_common = SessionCommonInfo::from_method_name(false, false, "None".into());
+        let (writer, writer_rx) = mpsc::unbounded_channel();
+        drop(writer_rx);
+        outlet.session_info_map.insert(
+            42,
+            SessionInfo {
+                sender: writer,
+                common_info: outlet_common,
+                tunnel_type: InletProxyType::TCP,
+                is_tcp: true,
+            },
+        );
+
+        let encoded = sender_common
+            .encode_data_and_limiting(Bytes::from_static(b"x"))
+            .await
+            .unwrap();
+        assert!(outlet.on_i2o_send_data(42, encoded).await.is_err());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iSendDataResult(42, 1))
+        ));
+
+        let refill = tokio::time::timeout(
+            Duration::from_secs(1),
+            sender_common.encode_data_and_limiting(Bytes::from(vec![0; 4 * 1024 * 1024])),
+        )
+        .await
+        .expect("SendData enqueue failure must release the flow permit")
+        .unwrap();
+        assert_eq!(refill.len(), 4 * 1024 * 1024);
+        outlet.session_info_map.remove(&42);
+        outlet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn send_data_decode_failure_ack_releases_flow_permits() {
+        let sender_common = SessionCommonInfo::from_method_name(false, false, "None".into());
+        let ack_common = sender_common.clone();
+        let (output_messages, mut received) = mpsc::unbounded_channel();
+        let callback: OutputFuncType = Arc::new(move |message| {
+            let sender_common = ack_common.clone();
+            let output_messages = output_messages.clone();
+            Box::pin(async move {
+                if let ProxyMessage::O2iSendDataResult(_, data_len) = &message {
+                    sender_common.flow_controller.release_read_permit(*data_len);
+                }
+                let _ = output_messages.send(message);
+            })
+        });
+        let outlet = Outlet::new(callback, "SendData decode permit release test".into());
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        outlet.session_info_map.insert(
+            43,
+            SessionInfo {
+                sender: writer,
+                common_info: SessionCommonInfo::from_method_name(false, true, "None".into()),
+                tunnel_type: InletProxyType::TCP,
+                is_tcp: true,
+            },
+        );
+
+        let encoded = sender_common
+            .encode_data_and_limiting(Bytes::from_static(b"bad"))
+            .await
+            .unwrap();
+        assert!(outlet.on_i2o_send_data(43, encoded).await.is_err());
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(1), received.recv())
+                .await
+                .unwrap(),
+            Some(ProxyMessage::O2iSendDataResult(43, 3))
+        ));
+        assert!(matches!(writer_rx.recv().await, Some(WriterMessage::Close)));
+
+        let refill = tokio::time::timeout(
+            Duration::from_secs(1),
+            sender_common.encode_data_and_limiting(Bytes::from(vec![0; 4 * 1024 * 1024])),
+        )
+        .await
+        .expect("SendData decode failure must release the flow permit")
+        .unwrap();
+        assert_eq!(refill.len(), 4 * 1024 * 1024);
+        outlet.session_info_map.remove(&43);
+        outlet.stop().await;
+    }
+
+    #[tokio::test]
+    async fn blocked_send_to_failure_ack_does_not_hold_session_map_lock() {
+        let entered_callback = Arc::new(Notify::new());
+        let release_callback = Arc::new(Notify::new());
+        let entered = entered_callback.clone();
+        let release = release_callback.clone();
+        let callback: OutputFuncType = Arc::new(move |message| {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                if matches!(message, ProxyMessage::O2iDisconnect(900)) {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            })
+        });
+        let outlet = Outlet::new(callback, "blocked failure ACK lock test".into());
+
+        outlet
+            .output
+            .send(ProxyMessage::O2iDisconnect(900))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), entered_callback.notified())
+            .await
+            .expect("output callback did not block");
+        // The callback is stalled, so these fill the entire bounded output queue.
+        for _ in 0..1000 {
+            outlet
+                .output
+                .send(ProxyMessage::O2iDisconnect(901))
+                .await
+                .unwrap();
+        }
+
+        let (writer, _writer_rx) = mpsc::unbounded_channel();
+        outlet.session_info_map.insert(
+            44,
+            SessionInfo {
+                sender: writer,
+                common_info: SessionCommonInfo::from_method_name(false, false, "None".into()),
+                tunnel_type: InletProxyType::TCP,
+                is_tcp: true,
+            },
+        );
+        let failure = tokio::spawn({
+            let outlet = outlet.clone();
+            async move {
+                outlet
+                    .on_i2o_send_to_data(44, Bytes::from_static(b"x"), "127.0.0.1:53".into())
+                    .await
+            }
+        });
+        let mut failure = failure;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut failure)
+                .await
+                .is_err(),
+            "failure ACK should be blocked by the full output queue"
+        );
+
+        let sessions = outlet.session_info_map.clone();
+        let mut removal = tokio::task::spawn_blocking(move || sessions.remove(&44).is_some());
+        let removal_result = tokio::time::timeout(Duration::from_millis(250), &mut removal).await;
+        let lock_was_available = removal_result.is_ok();
+
+        // Always unblock the callback before asserting, so a regression does not
+        // leave a blocked worker behind after the timed removal check.
+        release_callback.notify_one();
+        let removed = match removal_result {
+            Ok(result) => result.unwrap(),
+            Err(_) => tokio::time::timeout(Duration::from_secs(1), &mut removal)
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        assert!(lock_was_available, "failure ACK held a DashMap session ref");
+        assert!(removed);
+        assert!(tokio::time::timeout(Duration::from_secs(1), failure)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
+        outlet.stop().await;
     }
 }
