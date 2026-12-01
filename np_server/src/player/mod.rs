@@ -652,6 +652,18 @@ impl Player {
         crate::global::manager::GLOBAL_MANAGER
             .proxy_manager
             .clear_player_inlet_status(self.player_id);
+        // 在持有玩家锁时取出旧会话，再在锁外通知另一端，否则对端会话会一直挂着。
+        let sessions = crate::global::manager::GLOBAL_MANAGER
+            .proxy_manager
+            .take_player_proxy_sessions(self.player_id);
+        if !sessions.is_empty() {
+            tokio::spawn(
+                crate::global::manager::proxy::ProxyManager::terminate_offline_player_sessions(
+                    self.player_id,
+                    sessions,
+                ),
+            );
+        }
         self.session_id = 0;
         self.tx.take();
         self.addr.clear();

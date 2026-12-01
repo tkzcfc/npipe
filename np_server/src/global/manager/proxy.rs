@@ -30,11 +30,23 @@ pub struct InletRuntimeStatus {
     pub updated_at: i64,
 }
 
+/// 经服务端中转的代理会话两端，用于玩家离线时通知另一端关闭。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ProxySessionEnds {
+    /// 出口端（隧道 sender），0 表示服务端自身。
+    pub sender: PlayerId,
+    /// 入口端（隧道 receiver），0 表示服务端自身。
+    pub receiver: PlayerId,
+}
+
 pub struct ProxyManager {
     outlets: Arc<DashMap<u32, Arc<Outlet>>>,
     inlets: Arc<DashMap<u32, Inlet>>,
     /// tunnel_id -> 入口运行时状态
     inlet_status: DashMap<u32, InletRuntimeStatus>,
+    /// 活跃代理会话：转发 I2oConnect 时登记，断开或连接失败时移除，
+    /// 隧道变更与玩家离线时整体清理。单连接模式的会话也在这里，转发路由表只覆盖转发连接。
+    proxy_sessions: DashMap<ProxySessionKey, ProxySessionEnds>,
     sync_lock: Mutex<()>,
     shutdown: AtomicBool,
 }
@@ -45,6 +57,7 @@ impl ProxyManager {
             outlets: Arc::new(DashMap::new()),
             inlets: Arc::new(DashMap::new()),
             inlet_status: DashMap::new(),
+            proxy_sessions: DashMap::new(),
             sync_lock: Mutex::new(()),
             shutdown: AtomicBool::new(false),
         }
@@ -100,6 +113,104 @@ impl ProxyManager {
             self.inlet_status.retain(|_, s| s.reporter != player_id);
         }
     }
+    /// 根据经过服务端的代理消息维护活跃会话表。
+    fn track_proxy_message(
+        &self,
+        from_player_id: PlayerId,
+        to_player_id: PlayerId,
+        tunnel_id: u32,
+        message: &ProxyMessage,
+    ) {
+        match message {
+            ProxyMessage::I2oConnect(session_id, ..) => {
+                if self.shutdown.load(Ordering::Acquire) {
+                    return;
+                }
+                self.proxy_sessions.insert(
+                    ProxySessionKey {
+                        tunnel_id,
+                        session_id: *session_id,
+                    },
+                    ProxySessionEnds {
+                        sender: to_player_id,
+                        receiver: from_player_id,
+                    },
+                );
+            }
+            ProxyMessage::I2oDisconnect(session_id)
+            | ProxyMessage::O2iDisconnect(session_id)
+            | ProxyMessage::O2iConnect(session_id, false, _) => {
+                self.untrack_proxy_session(tunnel_id, *session_id);
+            }
+            _ => {}
+        }
+    }
+
+    fn untrack_proxy_session(&self, tunnel_id: u32, session_id: u32) {
+        self.proxy_sessions.remove(&ProxySessionKey {
+            tunnel_id,
+            session_id,
+        });
+    }
+
+    /// 隧道被删除、修改或停用时，两端都会收到通知并自行关闭会话，这里只清理登记。
+    pub(crate) fn clear_tunnel_proxy_sessions(&self, tunnel_id: u32) {
+        self.proxy_sessions
+            .retain(|key, _| key.tunnel_id != tunnel_id);
+    }
+
+    /// 取出并移除该玩家参与的全部会话。
+    ///
+    /// 必须在玩家下线的同一临界区内调用：此时新登录尚未建立会话，取出的只会是旧会话。
+    pub(crate) fn take_player_proxy_sessions(
+        &self,
+        player_id: PlayerId,
+    ) -> Vec<(ProxySessionKey, ProxySessionEnds)> {
+        if player_id == 0 {
+            return Vec::new();
+        }
+        let involves = |ends: &ProxySessionEnds| ends.sender == player_id || ends.receiver == player_id;
+        let keys: Vec<ProxySessionKey> = self
+            .proxy_sessions
+            .iter()
+            .filter(|entry| involves(entry.value()))
+            .map(|entry| *entry.key())
+            .collect();
+        keys.into_iter()
+            .filter_map(|key| self.proxy_sessions.remove_if(&key, |_, ends| involves(ends)))
+            .collect()
+    }
+
+    /// 玩家离线后通知其会话的另一端关闭：入口端收 O2iDisconnect，出口端收 I2oDisconnect。
+    ///
+    /// 不向离线玩家本端发送：它的旧连接已断开，新登录建立的同名会话也不能被误关。
+    pub(crate) async fn terminate_offline_player_sessions(
+        player_id: PlayerId,
+        sessions: Vec<(ProxySessionKey, ProxySessionEnds)>,
+    ) {
+        for (key, ends) in sessions {
+            debug!("terminate proxy session {key}: player {player_id} went offline");
+            if ends.receiver != player_id {
+                Self::send_proxy_message(
+                    ends.sender,
+                    ends.receiver,
+                    key.tunnel_id,
+                    ProxyMessage::O2iDisconnect(key.session_id),
+                )
+                .await;
+            }
+            if ends.sender != player_id {
+                Self::send_proxy_message(
+                    ends.receiver,
+                    ends.sender,
+                    key.tunnel_id,
+                    ProxyMessage::I2oDisconnect(key.session_id),
+                )
+                .await;
+            }
+        }
+    }
+
     pub async fn sync_tunnels(&self) {
         let _sync = self.sync_lock.lock().await;
         if self.shutdown.load(Ordering::Acquire) {
@@ -360,6 +471,7 @@ impl ProxyManager {
             }
         }
         self.inlet_status.clear();
+        self.proxy_sessions.clear();
     }
 
     /// 转发路径断开后终止其上的代理会话：向入口端发 O2iDisconnect，向出口端发 I2oDisconnect。
@@ -407,6 +519,12 @@ impl ProxyManager {
         tunnel_id: u32,
         proxy_message: ProxyMessage,
     ) {
+        GLOBAL_MANAGER.proxy_manager.track_proxy_message(
+            from_player_id,
+            to_player_id,
+            tunnel_id,
+            &proxy_message,
+        );
         if to_player_id == 0 {
             if message_bridge::is_i2o_message(&proxy_message) {
                 send_input_to_outlet(&tunnel_id, proxy_message).await;
@@ -428,6 +546,12 @@ impl ProxyManager {
 
         // 玩家离线或找不到
         if let Some(proxy_message) = offline_reply(&message, to_player_id) {
+            // 离线回复会直接结束会话，不再经过 send_proxy_message。
+            if let Some(session_id) = message_bridge::pb_proxy_session_id(&message) {
+                GLOBAL_MANAGER
+                    .proxy_manager
+                    .untrack_proxy_session(tunnel_id, session_id);
+            }
             if from_player_id == 0 {
                 if message_bridge::is_i2o_message(&proxy_message) {
                     send_input_to_outlet(&tunnel_id, proxy_message).await;
@@ -569,6 +693,88 @@ mod tests {
         assert_ne!(identity, outlet_identity(&updated));
     }
 
+    fn key(tunnel_id: u32, session_id: u32) -> ProxySessionKey {
+        ProxySessionKey {
+            tunnel_id,
+            session_id,
+        }
+    }
+
+    fn connect(session_id: u32) -> ProxyMessage {
+        ProxyMessage::I2oConnect(
+            session_id,
+            0,
+            true,
+            false,
+            "127.0.0.1:80".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+        )
+    }
+
+    #[test]
+    fn proxy_sessions_register_on_connect_and_end_on_disconnect_or_failure() {
+        let manager = ProxyManager::new();
+        // 入口端 2 经服务端连接出口端 3。
+        for session_id in 1..=4 {
+            manager.track_proxy_message(2, 3, 7, &connect(session_id));
+        }
+        assert_eq!(
+            manager.proxy_sessions.get(&key(7, 1)).map(|ends| *ends),
+            Some(ProxySessionEnds {
+                sender: 3,
+                receiver: 2
+            })
+        );
+
+        manager.track_proxy_message(2, 3, 7, &ProxyMessage::I2oDisconnect(1));
+        manager.track_proxy_message(3, 2, 7, &ProxyMessage::O2iDisconnect(2));
+        manager.track_proxy_message(3, 2, 7, &ProxyMessage::O2iConnect(3, false, "x".into()));
+        manager.track_proxy_message(3, 2, 7, &ProxyMessage::O2iConnect(4, true, String::new()));
+        manager.track_proxy_message(3, 2, 7, &ProxyMessage::O2iRecvData(4, vec![1].into()));
+
+        assert_eq!(manager.proxy_sessions.len(), 1);
+        assert!(manager.proxy_sessions.contains_key(&key(7, 4)));
+    }
+
+    #[test]
+    fn offline_player_sessions_are_taken_once_without_touching_others() {
+        let manager = ProxyManager::new();
+        manager.track_proxy_message(2, 3, 7, &connect(1)); // 2 入口 -> 3 出口
+        manager.track_proxy_message(0, 2, 8, &connect(1)); // 服务端入口 -> 2 出口
+        manager.track_proxy_message(4, 3, 9, &connect(1)); // 与玩家 2 无关
+
+        let mut taken = manager.take_player_proxy_sessions(2);
+        taken.sort_by_key(|(key, _)| key.tunnel_id);
+        assert_eq!(
+            taken,
+            vec![
+                (
+                    key(7, 1),
+                    ProxySessionEnds {
+                        sender: 3,
+                        receiver: 2
+                    }
+                ),
+                (
+                    key(8, 1),
+                    ProxySessionEnds {
+                        sender: 2,
+                        receiver: 0
+                    }
+                ),
+            ]
+        );
+        assert!(manager.take_player_proxy_sessions(2).is_empty());
+        // 服务端自身不是在线玩家，不能借 0 清掉所有服务端隧道的会话。
+        assert!(manager.take_player_proxy_sessions(0).is_empty());
+        assert!(manager.proxy_sessions.contains_key(&key(9, 1)));
+
+        manager.clear_tunnel_proxy_sessions(9);
+        assert!(manager.proxy_sessions.is_empty());
+    }
+
     #[tokio::test]
     async fn shutdown_removes_runtime_state_and_blocks_future_sync() {
         let manager = ProxyManager::new();
@@ -580,8 +786,12 @@ mod tests {
             .inlets
             .insert(7, Inlet::new(callback, "test inlet".into()));
         manager.set_inlet_status(7, 0, true, String::new(), "127.0.0.1:0".into());
+        manager.track_proxy_message(2, 0, 7, &connect(1));
 
         manager.shutdown().await;
+        assert!(manager.proxy_sessions.is_empty());
+        manager.track_proxy_message(2, 0, 7, &connect(2));
+        assert!(manager.proxy_sessions.is_empty());
         assert!(manager.outlets.is_empty());
         assert!(manager.inlets.is_empty());
         assert!(manager.inlet_status.is_empty());

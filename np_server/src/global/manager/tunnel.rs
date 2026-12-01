@@ -226,6 +226,9 @@ impl TunnelManager {
     }
 
     async fn clear_forward_sessions(tunnel: &tunnel::Model) {
+        GLOBAL_MANAGER
+            .proxy_manager
+            .clear_tunnel_proxy_sessions(tunnel.id);
         for player_id in [tunnel.sender, tunnel.receiver] {
             if let Some(player) = GLOBAL_MANAGER.player_manager.get_player(player_id) {
                 player.write().await.clear_tunnel_sessions(tunnel.id);
