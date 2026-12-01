@@ -61,6 +61,14 @@ python3 tests/forward_path_fault_test.py
 python3 tests/forward_path_fault_test.py --transport ws --rounds 5
 ```
 
+玩家离线回归：在两个客户端之间打开多条空闲的代理连接，通过 Admin API 把其中一端踢下线，要求另一端的会话在 5 秒内全部关闭（踢入口端时检查出口端到目标的连接，踢出口端时检查入口端的用户连接），被踢的客户端重新登录后新连接照常可用。空闲连接没有流量，只能靠服务端通知另一端。默认依次覆盖 `tcp`、`kcp`、`ws`、`quic`，`--max-connections 0` 测试单连接模式。
+
+```bash
+cargo build -p np_server -p np_client
+python3 tests/offline_peer_test.py
+python3 tests/offline_peer_test.py --transports kcp quic --max-connections 0
+```
+
 账号一致性与停服流量回归同样使用临时 SQLite 数据库：
 
 ```bash
