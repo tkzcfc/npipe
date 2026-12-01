@@ -1,5 +1,5 @@
 use crate::net::session_delegate::SessionDelegate;
-use crate::net::{net_session, udp_session, SendMessageFuncType, WriterMessage};
+use crate::net::{net_session, udp_session, udp_socket, SendMessageFuncType, WriterMessage};
 use crate::proxy::common::{InputSenderType, SessionCommonInfo};
 use crate::proxy::crypto::get_method;
 use crate::proxy::inlet::InletProxyType;
@@ -618,7 +618,9 @@ impl Outlet {
         } else {
             debug!("udp_connect: {}", addr);
             let any_addr = "0.0.0.0:0".parse::<SocketAddr>()?;
-            let socket = Arc::new(UdpSocket::bind(any_addr).await?);
+            let socket = UdpSocket::bind(any_addr).await?;
+            udp_socket::configure(&socket);
+            let socket = Arc::new(socket);
 
             let addr = if addr.is_empty() {
                 any_addr

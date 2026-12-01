@@ -1,6 +1,6 @@
 use crate::net::limit::try_acquire_connection;
 use crate::net::session_delegate::CreateSessionDelegateCallback;
-use crate::net::{net_session, udp_session};
+use crate::net::{net_session, udp_session, udp_socket};
 use bytes::Bytes;
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
@@ -30,38 +30,27 @@ pub async fn run_server(
         let session_map: Arc<DashMap<SocketAddr, mpsc::Sender<Bytes>>> = Arc::new(DashMap::new());
         let mut buf = [0u8; 65535];
         let socket = Arc::new(socket);
-        /// 连续错误超过此值视为 socket 不可恢复，退出接收循环
-        const MAX_CONSECUTIVE_ERRORS: u32 = 10;
         let mut consecutive_errors: u32 = 0;
 
         loop {
             let (amt, addr) = match socket.recv_from(&mut buf).await {
                 Ok(v) => {
-                    consecutive_errors = 0; // 成功后重置错误计数
+                    consecutive_errors = 0;
                     v
+                }
+                // ICMP 反馈（如 Windows 的 WSAECONNRESET）一次事件只报一次，
+                // 直接继续即可；这里等待会拖慢所有会话的收包。
+                Err(e) if udp_socket::is_transient_recv_error(&e) => {
+                    trace!("UDP recv_from transient error: {e}");
+                    continue;
                 }
                 Err(e) => {
                     consecutive_errors += 1;
-
-                    // Windows: WSAECONNRESET (10054) —— 对端 ICMP "port unreachable"
-                    // 反射回本 socket，属于可恢复错误，直接 continue。
-                    // 但若连续错误过多，说明 socket 可能已损坏，退出避免 CPU 空转。
-                    #[cfg(windows)]
-                    if e.raw_os_error() == Some(10054) && consecutive_errors <= 3 {
-                        continue;
-                    }
-
-                    if consecutive_errors >= MAX_CONSECUTIVE_ERRORS {
-                        error!("UDP recv_from too many consecutive errors ({consecutive_errors}), last: {e}, exiting recv loop");
+                    if consecutive_errors >= udp_socket::MAX_CONSECUTIVE_RECV_ERRORS {
+                        error!("UDP recv_from failed {consecutive_errors} times in a row, last: {e}, exiting recv loop");
                         break;
                     }
-
-                    warn!(
-                        "UDP recv_from error ({consecutive_errors}/{MAX_CONSECUTIVE_ERRORS}): {e}"
-                    );
-                    // 指数退避，避免 CPU 空转：1ms → 2ms → 4ms … 上限 32ms
-                    let backoff = Duration::from_millis(1u64 << (consecutive_errors - 1).min(5));
-                    tokio::time::sleep(backoff).await;
+                    warn!("UDP recv_from error ({consecutive_errors}): {e}");
                     continue;
                 }
             };

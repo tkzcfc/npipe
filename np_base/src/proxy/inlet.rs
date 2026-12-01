@@ -1,6 +1,6 @@
 use crate::net::session_delegate::SessionDelegate;
 use crate::net::WriterMessage;
-use crate::net::{tcp_server, udp_server};
+use crate::net::{tcp_server, udp_server, udp_socket};
 use crate::proxy::common::SessionCommonInfo;
 use crate::proxy::http::HttpContext;
 use crate::proxy::proxy_context::{ProxyContext, ProxyContextData, UniversalProxy};
@@ -172,6 +172,7 @@ impl Inlet {
             }
             InletProxyType::UDP => {
                 let socket = UdpSocket::bind(&listen_addr).await?;
+                udp_socket::configure(&socket);
                 self.input = Some(input_tx.clone());
                 is_running.store(true, Ordering::Relaxed);
 

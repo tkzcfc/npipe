@@ -1,6 +1,6 @@
 pub mod target_addr;
 
-use crate::net::{SendMessageFuncType, WriterMessage};
+use crate::net::{udp_socket, SendMessageFuncType, WriterMessage};
 use crate::proxy::common::SessionCommonInfo;
 use crate::proxy::inlet::InletProxyType;
 use crate::proxy::proxy_context::{ProxyContext, ProxyContextData};
@@ -651,6 +651,7 @@ impl Socks5Context {
 
     async fn udp_bind(&mut self) -> anyhow::Result<Vec<u8>> {
         let socket = UdpSocket::bind("0.0.0.0:0").await?;
+        udp_socket::configure(&socket);
         let expected_ip = self
             .peer_addr
             .ok_or_else(|| anyhow!("missing SOCKS5 TCP peer"))?
@@ -677,6 +678,7 @@ impl Socks5Context {
 
         tokio::spawn(async move {
             let mut read_buf = [0; 65535]; // 最大允许的UDP数据包大小
+            let mut consecutive_errors: u32 = 0;
             loop {
                 // 检查是否取消
                 select! {
@@ -687,6 +689,7 @@ impl Socks5Context {
                     result = socket.recv_from(&mut read_buf) => {
                         match result {
                             Ok((amt, addr)) => {
+                                consecutive_errors = 0;
                                 if addr.ip() != expected_ip || udp_peer.is_some_and(|peer| peer != addr) {
                                     continue;
                                 }
@@ -712,9 +715,15 @@ impl Socks5Context {
                                     break;
                                 }
                             }
-                            Err(_e) => {
-                                // warn!("UDP receive error: {_e}");
+                            Err(err) if udp_socket::is_transient_recv_error(&err) => {
                                 continue;
+                            }
+                            Err(err) => {
+                                consecutive_errors += 1;
+                                if consecutive_errors >= udp_socket::MAX_CONSECUTIVE_RECV_ERRORS {
+                                    warn!("Socks5 UDP recv_from failed {consecutive_errors} times in a row, last: {err}");
+                                    break;
+                                }
                             }
                         }
                     }

@@ -1,5 +1,5 @@
 use crate::net::session_delegate::SessionDelegate;
-use crate::net::WriterMessage;
+use crate::net::{udp_socket, WriterMessage};
 use bytes::Bytes;
 use log::error;
 use std::io;
@@ -86,12 +86,23 @@ async fn poll_read(
     last_active: LastActiveTime,
 ) {
     let mut buf = [0; 65535];
+    let mut consecutive_errors: u32 = 0;
     loop {
         wait_until_ready(delegate.as_ref()).await;
 
         match socket.recv_from(&mut buf).await {
-            Err(_) => continue,
+            // 已 connect 的 socket 在目标端口未开放时会收到 ConnectionRefused，
+            // 目标可能稍后才启动，不关闭会话，由空闲超时回收。
+            Err(err) if udp_socket::is_transient_recv_error(&err) => continue,
+            Err(err) => {
+                consecutive_errors += 1;
+                if consecutive_errors >= udp_socket::MAX_CONSECUTIVE_RECV_ERRORS {
+                    error!("[{addr}] UDP recv_from failed {consecutive_errors} times in a row, last: {err}");
+                    break;
+                }
+            }
             Ok((amt, peer_addr)) => {
+                consecutive_errors = 0;
                 last_active.touch();
                 // Bytes::copy_from_slice 只做一次内存拷贝（从内核缓冲区到用户空间已不可避免）
                 let data = Bytes::copy_from_slice(&buf[..amt]);

@@ -12,6 +12,7 @@ pub mod tcp_server;
 pub mod tls;
 pub mod udp_server;
 pub mod udp_session;
+pub mod udp_socket;
 
 #[cfg(feature = "kcp")]
 pub mod kcp_server;
