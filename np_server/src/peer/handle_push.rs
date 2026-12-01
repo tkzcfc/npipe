@@ -18,10 +18,15 @@ impl Peer {
         if let MessageType::GenericTransportClosedNtf(ntf) = &message {
             if self.connection_kind == PeerConnectionKind::Control {
                 if let Some(player) = &self.player {
-                    let mut player = player.write().await;
-                    if player.get_session_id() == self.session_id {
-                        player.peer_closed_forward_connection(ntf.connection_id);
-                    }
+                    let failed_sessions = {
+                        let mut player = player.write().await;
+                        if player.get_session_id() == self.session_id {
+                            player.peer_closed_forward_connection(ntf.connection_id)
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    ProxyManager::fail_forward_sessions(failed_sessions).await;
                 }
             }
             return Ok(());
@@ -138,7 +143,10 @@ impl Peer {
             if let (Some(player), Some(session_id)) = (&self.player, proxy_session_id) {
                 if proxy_is_disconnect {
                     // 故障路径的断开通知也允许通过控制连接完成清理。
-                    player.write().await.unbind_forward_session(session_id);
+                    player.write().await.on_client_proxy_disconnect(session_id);
+                } else if player.read().await.is_failed_forward_session(&session_id) {
+                    // 所在路径已断开，两端都已收到断开通知；迟到的数据不能再转发或重新绑定。
+                    return Ok(());
                 } else if self.connection_kind == PeerConnectionKind::Forward
                     && !player
                         .read()

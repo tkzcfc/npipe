@@ -8,6 +8,7 @@ use crate::global::forward_rule::{
     resolve_unsatisfied_sniff, select_forward_rule, SelectResult, ILLEGAL_TRAFFIC_SNIFF_MAX_BYTES,
     ILLEGAL_TRAFFIC_SNIFF_TIMEOUT,
 };
+use crate::global::manager::proxy::ProxyManager;
 use crate::global::GLOBAL_DB_POOL;
 use crate::orm_entity::login_history;
 use crate::player::Player;
@@ -342,17 +343,22 @@ impl Peer {
 
         // Session cleanup must complete before any fallible database operation.
         if let Some(player) = self.player.take() {
-            let mut p = player.write().await;
-            match self.connection_kind {
-                PeerConnectionKind::Control | PeerConnectionKind::Unknown => {
-                    if p.get_session_id() == self.session_id {
-                        p.on_disconnect_session();
+            let failed_sessions = {
+                let mut p = player.write().await;
+                match self.connection_kind {
+                    PeerConnectionKind::Control | PeerConnectionKind::Unknown => {
+                        if p.get_session_id() == self.session_id {
+                            p.on_disconnect_session();
+                        }
+                        Vec::new()
+                    }
+                    PeerConnectionKind::Forward => {
+                        p.remove_forward_connection(self.connection_id, self.session_id)
                     }
                 }
-                PeerConnectionKind::Forward => {
-                    p.remove_forward_connection(self.connection_id, self.session_id);
-                }
-            }
+            };
+            // 玩家锁已释放：通知会再次获取两端玩家的锁。
+            ProxyManager::fail_forward_sessions(failed_sessions).await;
         }
         if let Some(mut writer) = self.traffic_forward_writer.take() {
             let _ = writer.shutdown().await;

@@ -8,6 +8,8 @@ use np_base::proxy::outlet::{Outlet, OutletPolicy};
 use np_base::proxy::{OutputFuncType, ProxyMessage};
 use np_proto::message_map::{get_message_size, MessageType};
 use np_proto::utils::message_bridge;
+use np_proto::utils::message_bridge::ProxySessionKey;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -360,6 +362,45 @@ impl ProxyManager {
         self.inlet_status.clear();
     }
 
+    /// 转发路径断开后终止其上的代理会话：向入口端发 O2iDisconnect，向出口端发 I2oDisconnect。
+    ///
+    /// 在途字节已随路径丢失，会话不能换路径继续，否则字节流会缺一段或流控确认永久丢失。
+    /// 调用方必须先释放玩家锁，这里会再次获取两端玩家的锁。
+    pub(crate) async fn fail_forward_sessions(keys: Vec<ProxySessionKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        let endpoints: HashMap<u32, (PlayerId, PlayerId)> = {
+            let tunnels = GLOBAL_MANAGER.tunnel_manager.tunnels.read().await;
+            tunnels
+                .iter()
+                .filter(|tunnel| keys.iter().any(|key| key.tunnel_id == tunnel.id))
+                .map(|tunnel| (tunnel.id, (tunnel.sender, tunnel.receiver)))
+                .collect()
+        };
+        for key in keys {
+            // 隧道已删除时两端会收到 ModifyTunnelNtf 并自行关闭会话。
+            let Some(&(sender, receiver)) = endpoints.get(&key.tunnel_id) else {
+                continue;
+            };
+            debug!("terminate proxy session {key}: forward path closed");
+            Self::send_proxy_message(
+                sender,
+                receiver,
+                key.tunnel_id,
+                ProxyMessage::O2iDisconnect(key.session_id),
+            )
+            .await;
+            Self::send_proxy_message(
+                receiver,
+                sender,
+                key.tunnel_id,
+                ProxyMessage::I2oDisconnect(key.session_id),
+            )
+            .await;
+        }
+    }
+
     pub(crate) async fn send_proxy_message(
         from_player_id: PlayerId,
         to_player_id: PlayerId,
@@ -430,15 +471,12 @@ async fn deliver_pb_to_player(player_id: PlayerId, message: &MessageType) -> boo
         if !p.is_online() {
             return false;
         }
+        let Some(tx) = p.resolve_proxy_sender(message) else {
+            // 会话已失败：玩家在线，消息按设计丢弃，不计流量，也不触发离线回复。
+            return true;
+        };
         p.traffic_tx.fetch_add(tx_bytes, Ordering::Relaxed);
-        match p.resolve_proxy_sender(message) {
-            Some(tx) => tx,
-            None => {
-                drop(p);
-                let _ = package_and_send_message(&None, 0, message, true);
-                return true;
-            }
-        }
+        tx
     };
 
     let _ = package_and_send_message(&Some(tx), 0, message, true);

@@ -16,6 +16,12 @@ use tokio::sync::RwLock;
 
 pub type PlayerId = u32;
 
+/// 转发路径断开后，其上会话的失败标记保留时长（秒）。
+///
+/// 标记期间迟到的数据帧直接丢弃，不允许迁移到其它路径继续传输；
+/// 收到客户端的断开消息或超时后清除，保证失败标记有界。
+const FAILED_FORWARD_SESSION_TTL_SECS: i64 = 60;
+
 /// 在线用户名下的一条已认证转发路径。
 ///
 /// 这条路径可以是 TCP/KCP/WS 的物理连接，也可以是 QUIC 的逻辑流。
@@ -70,6 +76,10 @@ pub struct Player {
     forward_connections: HashMap<u64, PlayerConnection>,
     /// 代理会话到转发连接的路由表，键包含隧道 ID，值为连接 ID。
     forward_session_routes: HashMap<ProxySessionKey, u64>,
+    /// 所在转发路径已断开的代理会话，值为标记时间（Unix 秒）。
+    ///
+    /// 路径断开会丢失在途字节，会话不能静默迁移到别的路径，只能终止。
+    failed_forward_sessions: HashMap<ProxySessionKey, i64>,
     /// 控制连接登录成功后生成的临时令牌，用于后续转发连接快速绑定；控制连接断开时清理。
     transport_token: String,
     /// 服务端与客户端协商后的最大转发连接数量，0 表示关闭多连接传输模式并保持单连接行为。
@@ -95,6 +105,7 @@ impl Player {
             traffic_tx: Arc::new(AtomicU64::new(0)),
             forward_connections: HashMap::new(),
             forward_session_routes: HashMap::new(),
+            failed_forward_sessions: HashMap::new(),
             transport_token: String::new(),
             transport_max_connections: 0,
             transport_min_connections: 0,
@@ -207,6 +218,7 @@ impl Player {
         self.support_transport_close = support_transport_close;
         self.forward_connections.clear();
         self.forward_session_routes.clear();
+        self.failed_forward_sessions.clear();
 
         if max_connections == 0 {
             self.transport_token.clear();
@@ -271,24 +283,40 @@ impl Player {
         Ok(())
     }
 
-    pub fn remove_forward_connection(&mut self, connection_id: u64, session_id: u32) {
+    /// 转发连接断开。返回绑定在该路径上、需要通知两端终止的代理会话。
+    #[must_use]
+    pub fn remove_forward_connection(
+        &mut self,
+        connection_id: u64,
+        session_id: u32,
+    ) -> Vec<ProxySessionKey> {
         // 重登后客户端的连接 ID 会从 1 重启；旧连接的迟到 EOF 不能关闭新池中的同名路径。
         if self
             .forward_connections
             .get(&connection_id)
             .is_some_and(|connection| connection.session_id == session_id)
         {
-            self.close_forward_connection(connection_id, true);
+            self.close_forward_connection(connection_id, true)
+        } else {
+            Vec::new()
         }
     }
 
-    pub fn peer_closed_forward_connection(&mut self, connection_id: u64) {
+    /// 客户端通知路径已关闭。返回需要通知两端终止的代理会话。
+    #[must_use]
+    pub fn peer_closed_forward_connection(&mut self, connection_id: u64) -> Vec<ProxySessionKey> {
         if self.support_transport_close {
-            self.close_forward_connection(connection_id, false);
+            self.close_forward_connection(connection_id, false)
+        } else {
+            Vec::new()
         }
     }
 
-    fn close_forward_connection(&mut self, connection_id: u64, notify_peer: bool) {
+    fn close_forward_connection(
+        &mut self,
+        connection_id: u64,
+        notify_peer: bool,
+    ) -> Vec<ProxySessionKey> {
         if let Some(connection) = self.forward_connections.remove(&connection_id) {
             info!(
                 "forward transport disconnected, player_id:{}, connection_id:{}, remaining_connections:{}",
@@ -306,13 +334,27 @@ impl Player {
             }
             let _ = connection.tx.send(WriterMessage::Close);
         }
+        let now = Utc::now().timestamp();
+        let mut failed = Vec::new();
         self.forward_session_routes
-            .retain(|_, route_connection_id| *route_connection_id != connection_id);
+            .retain(|key, route_connection_id| {
+                if *route_connection_id != connection_id {
+                    return true;
+                }
+                failed.push(*key);
+                false
+            });
+        for key in &failed {
+            self.failed_forward_sessions.insert(*key, now);
+        }
+        failed
     }
 
-    pub fn close_idle_forward_connections(&mut self, now: i64) {
+    /// 回收空闲转发路径。空闲路径上没有活跃会话，正常情况下返回空列表。
+    #[must_use]
+    pub fn close_idle_forward_connections(&mut self, now: i64) -> Vec<ProxySessionKey> {
         if self.transport_idle_timeout_secs == 0 {
-            return;
+            return Vec::new();
         }
 
         let idle_timeout_secs = i64::from(self.transport_idle_timeout_secs);
@@ -332,9 +374,32 @@ impl Player {
             )
             .collect::<Vec<_>>();
 
-        for connection_id in connection_ids {
-            self.close_forward_connection(connection_id, true);
-        }
+        connection_ids
+            .into_iter()
+            .flat_map(|connection_id| self.close_forward_connection(connection_id, true))
+            .collect()
+    }
+
+    /// 会话所在路径是否已经断开。
+    pub fn is_failed_forward_session(&self, session_id: &ProxySessionKey) -> bool {
+        self.failed_forward_sessions.contains_key(session_id)
+    }
+
+    /// 客户端发来断开消息：解除路由并清除失败标记。
+    pub fn on_client_proxy_disconnect(&mut self, session_id: ProxySessionKey) {
+        self.unbind_forward_session(session_id);
+        self.failed_forward_sessions.remove(&session_id);
+    }
+
+    pub fn has_failed_forward_sessions(&self) -> bool {
+        !self.failed_forward_sessions.is_empty()
+    }
+
+    /// 清除超时的失败标记，防止客户端一直不回断开消息时标记无限累积。
+    pub fn purge_failed_forward_sessions(&mut self, now: i64) {
+        self.failed_forward_sessions.retain(|_, failed_at| {
+            now.saturating_sub(*failed_at) < FAILED_FORWARD_SESSION_TTL_SECS
+        });
     }
 
     pub fn bind_forward_session(&mut self, session_id: ProxySessionKey, connection_id: u64) {
@@ -410,6 +475,8 @@ impl Player {
         for session in sessions {
             self.unbind_forward_session(session);
         }
+        self.failed_forward_sessions
+            .retain(|key, _| key.tunnel_id != tunnel_id);
     }
 
     /// 会话已经绑定到这条转发连接时，只刷新活跃时间。
@@ -428,6 +495,11 @@ impl Player {
 
     /// 读锁路径：能直接发出去就返回发送端，否则交给写锁。
     pub fn prepare_proxy_send(&self, message: &MessageType) -> ProxySendPrep {
+        if message_bridge::pb_proxy_session_key(message)
+            .is_some_and(|key| self.failed_forward_sessions.contains_key(&key))
+        {
+            return ProxySendPrep::NeedsWrite;
+        }
         if message_bridge::pb_proxy_is_disconnect(message)
             && !self.forward_session_routes.is_empty()
         {
@@ -455,6 +527,8 @@ impl Player {
     }
 
     /// 写锁路径：必要时绑定路由，返回发送端。组包由调用方在锁外完成。
+    ///
+    /// 返回 `None` 表示消息应丢弃：会话所在路径已断开，迟到的数据不能换路径继续发送。
     pub fn resolve_proxy_sender(
         &mut self,
         message: &MessageType,
@@ -462,6 +536,15 @@ impl Player {
         let Some(session_id) = message_bridge::pb_proxy_session_key(message) else {
             return self.tx.clone();
         };
+
+        if self.failed_forward_sessions.contains_key(&session_id) {
+            // 断开通知走控制连接；保留标记，直到客户端回复断开或超时。
+            return if message_bridge::pb_proxy_is_disconnect(message) {
+                self.tx.clone()
+            } else {
+                None
+            };
+        }
 
         let mut connection_id = self.forward_session_routes.get(&session_id).copied();
         if connection_id
@@ -564,6 +647,7 @@ impl Player {
             let _ = connection.tx.send(WriterMessage::Close);
         }
         self.forward_session_routes.clear();
+        self.failed_forward_sessions.clear();
         // 玩家离线：其上报的入口监听状态不再可信
         crate::global::manager::GLOBAL_MANAGER
             .proxy_manager
@@ -678,6 +762,7 @@ mod tests {
             traffic_tx: Arc::new(AtomicU64::new(0)),
             forward_connections: HashMap::new(),
             forward_session_routes: HashMap::new(),
+            failed_forward_sessions: HashMap::new(),
             transport_token: String::new(),
             transport_max_connections: max_connections,
             transport_min_connections: 0,
@@ -782,7 +867,9 @@ mod tests {
             player.transport_min_connections = 1;
             add_forward_connection(&mut player, 1);
             add_forward_connection(&mut player, 2);
-            player.close_idle_forward_connections(Utc::now().timestamp() + 10);
+            assert!(player
+                .close_idle_forward_connections(Utc::now().timestamp() + 10)
+                .is_empty());
             assert_eq!(player.forward_connections.len(), 1);
             if supported {
                 let WriterMessage::Send(frame, _) = notifications.try_recv().unwrap() else {
@@ -794,7 +881,7 @@ mod tests {
                     MessageType::GenericTransportClosedNtf(_)
                 ));
                 let remaining = *player.forward_connections.keys().next().unwrap();
-                player.peer_closed_forward_connection(remaining);
+                assert!(player.peer_closed_forward_connection(remaining).is_empty());
                 assert!(player.forward_connections.is_empty());
             }
             assert!(notifications.try_recv().is_err());
@@ -805,9 +892,9 @@ mod tests {
     fn old_connection_eof_cannot_close_a_new_logins_path_with_the_same_id() {
         let mut player = online_player(2, 60);
         add_forward_connection(&mut player, 1);
-        player.remove_forward_connection(1, 99);
+        assert!(player.remove_forward_connection(1, 99).is_empty());
         assert!(player.forward_connections.contains_key(&1));
-        player.remove_forward_connection(1, 101);
+        assert!(player.remove_forward_connection(1, 101).is_empty());
         assert!(player.forward_connections.is_empty());
     }
 
@@ -853,10 +940,86 @@ mod tests {
             session_id: 55,
         };
         player.bind_forward_session(key, 1);
-        player.remove_forward_connection(1, 101);
+        assert_eq!(player.remove_forward_connection(1, 101), vec![key]);
 
         assert!(!player.forward_connections.contains_key(&1));
         assert!(!player.forward_session_routes.contains_key(&key));
+    }
+
+    fn data_message(key: ProxySessionKey) -> MessageType {
+        message_bridge::proxy_message_2_pb(
+            np_base::proxy::ProxyMessage::O2iRecvData(key.session_id, vec![1, 2, 3].into()),
+            key.tunnel_id,
+        )
+    }
+
+    fn disconnect_message(key: ProxySessionKey) -> MessageType {
+        message_bridge::proxy_message_2_pb(
+            np_base::proxy::ProxyMessage::O2iDisconnect(key.session_id),
+            key.tunnel_id,
+        )
+    }
+
+    #[test]
+    fn sessions_on_a_closed_path_fail_instead_of_migrating() {
+        let mut player = online_player(2, 60);
+        let (control, mut control_rx) = unbounded_channel();
+        player.tx = Some(control);
+        add_forward_connection(&mut player, 1);
+        add_forward_connection(&mut player, 2);
+        let key = ProxySessionKey {
+            tunnel_id: 3,
+            session_id: 9,
+        };
+        player.bind_forward_session(key, 1);
+
+        assert_eq!(player.remove_forward_connection(1, 101), vec![key]);
+        assert!(player.is_failed_forward_session(&key));
+
+        // 迟到的数据不能被换到路径 2 上继续发送。
+        let data = data_message(key);
+        assert!(matches!(
+            player.prepare_proxy_send(&data),
+            ProxySendPrep::NeedsWrite
+        ));
+        assert!(player.resolve_proxy_sender(&data).is_none());
+        assert!(!player.forward_session_routes.contains_key(&key));
+        assert_eq!(player.forward_connections[&2].active_sessions, 0);
+
+        // 断开通知走控制连接，失败标记保留到客户端回复断开。
+        let disconnect = disconnect_message(key);
+        let tx = player.resolve_proxy_sender(&disconnect).unwrap();
+        tx.send(WriterMessage::Flush).unwrap();
+        assert!(matches!(control_rx.try_recv(), Ok(WriterMessage::Flush)));
+        assert!(player.is_failed_forward_session(&key));
+
+        player.on_client_proxy_disconnect(key);
+        assert!(!player.has_failed_forward_sessions());
+    }
+
+    #[test]
+    fn failed_session_marks_expire_and_reset_on_new_login() {
+        let mut player = online_player(2, 60);
+        add_forward_connection(&mut player, 1);
+        let key = ProxySessionKey {
+            tunnel_id: 3,
+            session_id: 9,
+        };
+        player.bind_forward_session(key, 1);
+        assert_eq!(player.remove_forward_connection(1, 101), vec![key]);
+
+        let now = Utc::now().timestamp();
+        player.purge_failed_forward_sessions(now);
+        assert!(player.is_failed_forward_session(&key));
+        player.purge_failed_forward_sessions(now + FAILED_FORWARD_SESSION_TTL_SECS + 1);
+        assert!(!player.has_failed_forward_sessions());
+
+        add_forward_connection(&mut player, 2);
+        player.bind_forward_session(key, 2);
+        assert_eq!(player.remove_forward_connection(2, 102), vec![key]);
+        // 重新登录后客户端会话 ID 会重新分配，旧标记不能拦截新会话。
+        let _ = player.configure_transport(2, 0, 60, false);
+        assert!(!player.has_failed_forward_sessions());
     }
 
     #[test]
@@ -891,7 +1054,7 @@ mod tests {
             },
         );
 
-        player.close_idle_forward_connections(now);
+        assert!(player.close_idle_forward_connections(now).is_empty());
 
         assert!(!player.forward_connections.contains_key(&1));
         assert!(player.forward_connections.contains_key(&2));
@@ -943,9 +1106,13 @@ mod tests {
         for id in 1..=4 {
             add_forward_connection(&mut player, id);
         }
-        player.close_idle_forward_connections(Utc::now().timestamp() + 10);
+        assert!(player
+            .close_idle_forward_connections(Utc::now().timestamp() + 10)
+            .is_empty());
         assert_eq!(player.forward_connections.len(), 2);
-        player.close_idle_forward_connections(Utc::now().timestamp() + 20);
+        assert!(player
+            .close_idle_forward_connections(Utc::now().timestamp() + 20)
+            .is_empty());
         assert_eq!(player.forward_connections.len(), 2);
     }
 }

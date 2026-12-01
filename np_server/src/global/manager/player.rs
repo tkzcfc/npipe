@@ -1,3 +1,4 @@
+use crate::global::manager::proxy::ProxyManager;
 use crate::global::GLOBAL_DB_POOL;
 use crate::orm_entity::prelude::User;
 use crate::orm_entity::user;
@@ -353,37 +354,49 @@ pub(crate) fn start_transport_idle_cleanup_loop() {
                 .collect::<Vec<_>>();
 
             for player in players {
-                let (online, has_forward, control_idle) = {
+                let (online, has_forward, has_failed, control_idle) = {
                     let p = player.read().await;
                     let online = p.is_online();
                     if !online {
-                        (false, false, false)
+                        (false, false, false, false)
                     } else {
                         let control_idle = p.get_last_recv_time() > 0
                             && now.saturating_sub(p.get_last_recv_time())
                                 >= SESSION_IDLE_TIMEOUT_SECS;
-                        (true, p.has_forward_connections(), control_idle)
+                        (
+                            true,
+                            p.has_forward_connections(),
+                            p.has_failed_forward_sessions(),
+                            control_idle,
+                        )
                     }
                 };
                 if !online {
                     continue;
                 }
 
-                // 没有转发连接且控制连接仍活跃时，不拿写锁。
-                if !has_forward && !control_idle {
+                // 没有转发连接、失败标记且控制连接仍活跃时，不拿写锁。
+                if !has_forward && !has_failed && !control_idle {
                     continue;
                 }
 
-                let mut p = player.write().await;
-                if has_forward {
-                    p.close_idle_forward_connections(now);
-                }
-                if p.is_online()
-                    && p.get_last_recv_time() > 0
-                    && now.saturating_sub(p.get_last_recv_time()) >= SESSION_IDLE_TIMEOUT_SECS
-                {
-                    p.kick_offline("session idle timeout");
-                }
+                let failed_sessions = {
+                    let mut p = player.write().await;
+                    p.purge_failed_forward_sessions(now);
+                    let failed_sessions = if has_forward {
+                        p.close_idle_forward_connections(now)
+                    } else {
+                        Vec::new()
+                    };
+                    if p.is_online()
+                        && p.get_last_recv_time() > 0
+                        && now.saturating_sub(p.get_last_recv_time()) >= SESSION_IDLE_TIMEOUT_SECS
+                    {
+                        p.kick_offline("session idle timeout");
+                    }
+                    failed_sessions
+                };
+                ProxyManager::fail_forward_sessions(failed_sessions).await;
             }
         }
     });
