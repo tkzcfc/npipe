@@ -13,7 +13,7 @@ use dashmap::DashMap;
 use log::{debug, error, info, trace};
 use socket2::{SockRef, TcpKeepalive};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
@@ -62,6 +62,10 @@ pub struct Outlet {
     all_sessions_closed: Arc<Notify>,
     /// 同时向外建立的连接上限
     connect_permits: Arc<Semaphore>,
+    /// stop() 开始后置位，之后到达的连接请求直接拒绝，不再创建挂起连接。
+    stopping: AtomicBool,
+    /// stop() 等会话关闭完成后再取消，期间输出循环继续把断开通知转发给对端。
+    output_done: CancellationToken,
 }
 
 /// Immutable settings used to validate connect requests at the outlet boundary.
@@ -153,7 +157,7 @@ impl Outlet {
         description: String,
         policy: Option<OutletPolicy>,
     ) -> Arc<Self> {
-        let (notify_shutdown, mut receiver_shutdown) = broadcast::channel::<()>(1);
+        let (notify_shutdown, receiver_shutdown) = broadcast::channel::<()>(1);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = mpsc::channel::<ProxyMessage>(1000);
 
@@ -163,21 +167,24 @@ impl Outlet {
             description,
             policy,
             notify_shutdown: RwLock::new(Some(notify_shutdown)),
-            receiver_shutdown: receiver_shutdown.resubscribe(),
+            receiver_shutdown,
             output: output_tx,
             input: input_tx,
             session_count: Arc::new(AtomicUsize::new(0)),
             all_sessions_closed: Arc::new(Notify::new()),
             connect_permits: Arc::new(Semaphore::new(MAX_OUTLET_CONNECTIONS)),
+            stopping: AtomicBool::new(false),
+            output_done: CancellationToken::new(),
         });
 
         let outlet_cloned = outlet.clone();
 
-        // 通知会话结束
+        // 输出循环必须比会话活得久：停止时会话关闭产生的 O2iDisconnect 仍要转发出去，
+        // 否则对端会话不会关闭，两端传输层的会话绑定也无法释放。
+        let output_done = outlet.output_done.clone();
         tokio::spawn(async move {
             select! {
-                _= common::async_receive_output(output_rx, on_output_callback) => {}
-                _= receiver_shutdown.recv() => {}
+                _= forward_output(output_rx, on_output_callback, output_done) => {}
                 _= outlet.async_receive_input(input_rx) => {}
             }
             trace!("outlet async_receive_output finish");
@@ -193,10 +200,27 @@ impl Outlet {
     pub async fn stop(&self) {
         let notify_shutdown = self.notify_shutdown.write().await.take();
         if let Some(notify_shutdown) = notify_shutdown {
-            drop(notify_shutdown);
-            for pending in self.pending_connections.iter() {
-                pending.cancel();
+            // 与 I2oConnect 中“插入挂起连接后检查 stopping”配对：
+            // 要么这里能看到挂起连接，要么对方能看到 stopping 并自行拒绝。
+            self.stopping.store(true, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+
+            // 挂起连接尚未注册会话，不会走 on_session_close，由这里通知对端。
+            let pending: Vec<u32> = self
+                .pending_connections
+                .iter()
+                .map(|entry| {
+                    entry.value().cancel();
+                    *entry.key()
+                })
+                .collect();
+            for session_id in pending {
+                let _ = self
+                    .output
+                    .send(ProxyMessage::O2iDisconnect(session_id))
+                    .await;
             }
+            drop(notify_shutdown);
 
             // 先订阅再检查计数，避免竞态：
             // 若先 load() 得到 > 0，再调用 notified()，恰好在两者之间最后一个会话
@@ -217,6 +241,7 @@ impl Outlet {
             {
                 error!("Timeout waiting for client to stop");
             }
+            self.output_done.cancel();
         }
     }
 
@@ -304,6 +329,17 @@ impl Outlet {
                     session_id,
                     cancel: cancel.clone(),
                 };
+                fence(Ordering::SeqCst);
+                if self.stopping.load(Ordering::SeqCst) {
+                    // stop() 可能已经遍历过挂起连接，这里自行撤销并通知对端。
+                    drop(pending);
+                    drop(permit);
+                    let _ = self
+                        .output
+                        .send(ProxyMessage::O2iDisconnect(session_id))
+                        .await;
+                    return Ok(());
+                }
                 let mut connection_shutdown = shutdown_receiver.resubscribe();
                 tokio::spawn(async move {
                     let connection = Self::on_i2o_connect(
@@ -619,6 +655,27 @@ impl Outlet {
     }
 }
 
+/// 转发出口输出。`done` 取消后先排空已入队的消息再退出，避免丢失最后的断开通知。
+async fn forward_output(
+    mut output_rx: mpsc::Receiver<ProxyMessage>,
+    on_output_callback: OutputFuncType,
+    done: CancellationToken,
+) {
+    loop {
+        select! {
+            biased;
+            message = output_rx.recv() => match message {
+                Some(message) => on_output_callback(message).await,
+                None => return,
+            },
+            _ = done.cancelled() => break,
+        }
+    }
+    while let Ok(message) = output_rx.try_recv() {
+        on_output_callback(message).await;
+    }
+}
+
 //////////////////////////////////////////////////////////////////////////////////// OutletSession ////////////////////////////////////////////////////////////////////////////////////
 struct OutletSession {
     session_info_map: SessionInfoMap,
@@ -704,8 +761,8 @@ impl SessionDelegate for OutletSession {
                 result.map_err(|err| anyhow!("on_session_start: {err}"))
             }
         };
-        self.pending.take();
         if let Err(err) = result {
+            self.pending.take();
             self.session_info_map.remove(&session_id);
             self.session_registered = false;
             let _ = self
@@ -714,9 +771,11 @@ impl SessionDelegate for OutletSession {
                 .await;
             Err(err)
         } else {
-            // 只有成功时才增加计数，与 on_session_close 的 fetch_sub 对称
+            // 只有成功时才增加计数，与 on_session_close 的 fetch_sub 对称。
+            // 先计数再移除挂起记录：stop() 遍历时要么看到挂起记录，要么看到非零计数。
             self.session_count.fetch_add(1, Ordering::AcqRel);
             self.session_counted = true;
+            self.pending.take();
             Ok(())
         }
     }
@@ -883,6 +942,106 @@ mod cancellation_tests {
         assert!(pending_connections.is_empty());
         assert_eq!(count.load(Ordering::Acquire), 0);
         assert_eq!(permits.available_permits(), 1);
+    }
+
+    fn channel_output() -> (OutputFuncType, mpsc::UnboundedReceiver<ProxyMessage>) {
+        let (output, received) = mpsc::unbounded_channel();
+        let callback: OutputFuncType = Arc::new(move |message| {
+            let output = output.clone();
+            Box::pin(async move {
+                let _ = output.send(message);
+            })
+        });
+        (callback, received)
+    }
+
+    fn tcp_connect(session_id: u32, addr: String) -> ProxyMessage {
+        ProxyMessage::I2oConnect(
+            session_id,
+            InletProxyType::TCP as u8,
+            true,
+            false,
+            addr,
+            String::new(),
+            String::new(),
+            "127.0.0.1:12345".into(),
+        )
+    }
+
+    async fn next_message(received: &mut mpsc::UnboundedReceiver<ProxyMessage>) -> ProxyMessage {
+        tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .expect("outlet output timed out")
+            .expect("outlet output closed")
+    }
+
+    #[tokio::test]
+    async fn stop_forwards_disconnects_of_established_sessions() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (callback, mut received) = channel_output();
+        let outlet = Outlet::new(callback, "stop test".into());
+        outlet
+            .input(tcp_connect(7, listener.local_addr().unwrap().to_string()))
+            .await;
+        let (_target, _) = listener.accept().await.unwrap();
+        assert!(matches!(
+            next_message(&mut received).await,
+            ProxyMessage::O2iConnect(7, true, _)
+        ));
+
+        outlet.stop().await;
+
+        assert!(matches!(
+            next_message(&mut received).await,
+            ProxyMessage::O2iDisconnect(7)
+        ));
+        assert!(outlet.session_info_map.is_empty());
+        assert_eq!(outlet.session_count.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test]
+    async fn stop_notifies_peers_of_pending_connections() {
+        let (callback, mut received) = channel_output();
+        let outlet = Outlet::new(callback, "pending stop test".into());
+        let cancel = CancellationToken::new();
+        outlet.pending_connections.insert(9, cancel.clone());
+
+        outlet.stop().await;
+
+        assert!(cancel.is_cancelled());
+        assert!(matches!(
+            next_message(&mut received).await,
+            ProxyMessage::O2iDisconnect(9)
+        ));
+    }
+
+    #[tokio::test]
+    async fn connects_arriving_while_stopping_are_rejected() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (callback, mut received) = channel_output();
+        let outlet = Outlet::new(callback, "stopping test".into());
+        outlet.stopping.store(true, Ordering::SeqCst);
+
+        outlet
+            .input_internal(tcp_connect(11, listener.local_addr().unwrap().to_string()))
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            next_message(&mut received).await,
+            ProxyMessage::O2iDisconnect(11)
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+        assert!(outlet.pending_connections.is_empty());
+        assert_eq!(
+            outlet.connect_permits.available_permits(),
+            MAX_OUTLET_CONNECTIONS
+        );
+        outlet.stop().await;
     }
 }
 
