@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 mod user_identity;
 
-const CURRENT_SCHEMA_VERSION: i32 = 5;
+const CURRENT_SCHEMA_VERSION: i32 = 6;
 
 pub(crate) static GLOBAL_DB_POOL: OnceCell<DatabaseConnection> = OnceCell::const_new();
 static TRAFFIC_FLUSHER: OnceCell<(CancellationToken, Mutex<Option<JoinHandle<()>>>)> =
@@ -245,6 +245,11 @@ async fn run_schema_migrations(db: &DatabaseConnection, backend: DbBackend) -> a
         set_schema_version(db, 5).await?;
     }
 
+    if version < 6 {
+        ensure_bandwidth_limit_columns(db, backend).await?;
+        set_schema_version(db, 6).await?;
+    }
+
     Ok(())
 }
 
@@ -399,6 +404,40 @@ async fn ensure_total_traffic_columns(
         DbBackend::Sqlite => vec![
             "ALTER TABLE user ADD COLUMN total_bytes_in INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE user ADD COLUMN total_bytes_out INTEGER NOT NULL DEFAULT 0",
+        ],
+    };
+
+    for sql in columns {
+        if let Err(err) = db.execute(Statement::from_string(backend, sql)).await {
+            let msg = err.to_string().to_lowercase();
+            if !(msg.contains("duplicate")
+                || msg.contains("exists")
+                || msg.contains("duplicate column"))
+            {
+                return Err(err.into());
+            }
+        }
+    }
+
+    Ok(())
+}
+
+async fn ensure_bandwidth_limit_columns(
+    db: &DatabaseConnection,
+    backend: DbBackend,
+) -> anyhow::Result<()> {
+    let columns = match backend {
+        DbBackend::MySql => vec![
+            "ALTER TABLE user ADD COLUMN default_bandwidth_limit INT UNSIGNED NOT NULL DEFAULT 0",
+            "ALTER TABLE tunnel ADD COLUMN bandwidth_limit INT UNSIGNED NOT NULL DEFAULT 0",
+        ],
+        DbBackend::Postgres => vec![
+            "ALTER TABLE \"user\" ADD COLUMN IF NOT EXISTS default_bandwidth_limit INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tunnel ADD COLUMN IF NOT EXISTS bandwidth_limit INTEGER NOT NULL DEFAULT 0",
+        ],
+        DbBackend::Sqlite => vec![
+            "ALTER TABLE user ADD COLUMN default_bandwidth_limit INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tunnel ADD COLUMN bandwidth_limit INTEGER NOT NULL DEFAULT 0",
         ],
     };
 

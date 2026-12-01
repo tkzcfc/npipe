@@ -20,6 +20,8 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub custom_mapping: String,
     pub encryption_method: String,
+    /// 带宽限速（KiB/s，每个方向分别限制），0 表示不限速
+    pub bandwidth_limit: u32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

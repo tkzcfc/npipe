@@ -215,6 +215,7 @@ export default {
       reset_player_password: '重置密码',
       update_player_status: '修改用户状态',
       update_player_web_access: '修改后台访问权限',
+      update_player_bandwidth_limit: '修改默认隧道限速',
       kick_player: '踢下线',
       add_tunnel: '添加隧道',
       remove_tunnel: '删除隧道',
@@ -471,6 +472,22 @@ export default {
       description: '描述',
       actions: '操作',
     },
+  },
+
+  bandwidth: {
+    tunnelLimit: '带宽限速',
+    tunnelLimitHint: '上行和下行分别限制，修改后对现有连接立即生效。',
+    playerDefault: '默认隧道限速',
+    playerDefaultHint: '仅作为该用户新建隧道的默认值，修改不影响已有隧道。',
+    editPlayerDefault: '设置默认限速',
+    usePlayerDefault: '使用用户默认限速',
+    accountDefault: '使用账号默认限速',
+    adminOnly: '限速由管理员设置',
+    unlimited: '不限速',
+    custom: '自定义',
+    amountPlaceholder: '限速值',
+    invalid: '请输入大于 0 的限速值',
+    limitShort: '限速 {value}',
   },
 
   error: {

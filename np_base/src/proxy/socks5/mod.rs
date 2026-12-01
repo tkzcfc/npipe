@@ -753,6 +753,7 @@ async fn recv_udp_data(
     // | 2  |  1   |  1   | Variable |    2     | Variable |
     // +----+------+------+----------+----------+----------+
     let (addr, start) = parse_udp_packet(&buf[..amt])?;
+    common_data.throttle(amt - start).await?;
     let data = common_data
         .encode_data_and_limiting(Bytes::copy_from_slice(&buf[start..amt]))
         .await?;

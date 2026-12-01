@@ -23,6 +23,7 @@ import Spinner from '@/components/ui/Spinner.vue'
 import Pagination from '@/components/ui/Pagination.vue'
 import Switch from '@/components/ui/Switch.vue'
 import ActionMenu from '@/components/ui/ActionMenu.vue'
+import BandwidthLimitInput from '@/components/BandwidthLimitInput.vue'
 
 const { t } = useI18n()
 const router = useRouter()
@@ -155,16 +156,18 @@ onBeforeUnmount(() => {
 
 const addOpen = ref(false)
 const addLoading = ref(false)
-const addForm = reactive({ username: '', password: '' })
-const addErrors = reactive({ username: '', password: '' })
-const addDirty = computed(() => addOpen.value && (!!addForm.username || !!addForm.password))
+const addForm = reactive({ username: '', password: '', default_bandwidth_limit: 0 as number | null | undefined })
+const addErrors = reactive({ username: '', password: '', bandwidth: '' })
+const addDirty = computed(() => addOpen.value && (!!addForm.username || !!addForm.password || addForm.default_bandwidth_limit !== 0))
 const { confirmDiscard } = useUnsavedGuard(addDirty, () => t('common.unsavedLeave'))
 
 function openAdd() {
   addForm.username = ''
   addForm.password = ''
+  addForm.default_bandwidth_limit = 0
   addErrors.username = ''
   addErrors.password = ''
+  addErrors.bandwidth = ''
   addOpen.value = true
 }
 
@@ -180,14 +183,19 @@ function validateAdd() {
   addErrors.password = !addForm.password
     ? t('player.validation.passwordRequired')
     : (addForm.password.length > 15 ? t('player.validation.password') : '')
-  return !addErrors.username && !addErrors.password
+  addErrors.bandwidth = typeof addForm.default_bandwidth_limit === 'number' ? '' : t('bandwidth.invalid')
+  return !addErrors.username && !addErrors.password && !addErrors.bandwidth
 }
 
 async function handleAdd() {
   if (addLoading.value || !validateAdd()) return
   addLoading.value = true
   try {
-    const res = await playerApi.add({ ...addForm })
+    const res = await playerApi.add({
+      username: addForm.username,
+      password: addForm.password,
+      default_bandwidth_limit: addForm.default_bandwidth_limit ?? 0,
+    })
     if (res.data.code === 0) {
       toast.success(t('player.addSuccess'))
       addOpen.value = false
@@ -404,6 +412,13 @@ onMounted(async () => {
         </Field>
         <Field :label="t('player.password')" required :error="addErrors.password">
           <Input v-model="addForm.password" type="password" :invalid="!!addErrors.password" autocomplete="new-password" />
+        </Field>
+        <Field :label="t('bandwidth.playerDefault')" :hint="t('bandwidth.playerDefaultHint')" :error="addErrors.bandwidth">
+          <BandwidthLimitInput
+            v-model="addForm.default_bandwidth_limit"
+            :invalid="!!addErrors.bandwidth"
+            @update:model-value="addErrors.bandwidth = ''"
+          />
         </Field>
       </div>
       <template #footer>

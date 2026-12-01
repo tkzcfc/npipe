@@ -5,6 +5,7 @@ use dashmap::DashMap;
 use log::{debug, error};
 use np_base::proxy::inlet::{Inlet, InletDataEx, InletProxyType};
 use np_base::proxy::outlet::{Outlet, OutletPolicy};
+use np_base::proxy::rate_limit::{kib_to_bytes_per_sec, TunnelRateLimiters};
 use np_base::proxy::{OutputFuncType, ProxyMessage};
 use np_proto::message_map::{get_message_size, MessageType};
 use np_proto::utils::message_bridge;
@@ -12,6 +13,7 @@ use np_proto::utils::message_bridge::ProxySessionKey;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Mutex;
 
 /// 入口（监听端）运行时状态，仅保存在内存中
@@ -47,6 +49,9 @@ pub struct ProxyManager {
     /// 活跃代理会话：转发 I2oConnect 时登记，断开或连接失败时移除，
     /// 隧道变更与玩家离线时整体清理。单连接模式的会话也在这里，转发路由表只覆盖转发连接。
     proxy_sessions: DashMap<ProxySessionKey, ProxySessionEnds>,
+    /// tunnel_id -> 限速器。服务端自身的入口/出口直接按它限速；
+    /// 数据源是客户端时，按它推迟转发给数据源的流控确认，限制客户端的发送速度。
+    rate_limiters: DashMap<u32, TunnelRateLimiters>,
     sync_lock: Mutex<()>,
     shutdown: AtomicBool,
 }
@@ -58,6 +63,7 @@ impl ProxyManager {
             inlets: Arc::new(DashMap::new()),
             inlet_status: DashMap::new(),
             proxy_sessions: DashMap::new(),
+            rate_limiters: DashMap::new(),
             sync_lock: Mutex::new(()),
             shutdown: AtomicBool::new(false),
         }
@@ -211,6 +217,48 @@ impl ProxyManager {
         }
     }
 
+    /// 取得隧道的限速器并更新为当前速率；正在运行的会话共享同一个限速器，立即生效。
+    fn update_rate_limiters(&self, tunnel_id: u32, bandwidth_limit: u32) -> TunnelRateLimiters {
+        let bytes_per_sec = kib_to_bytes_per_sec(bandwidth_limit);
+        let limiters = self
+            .rate_limiters
+            .entry(tunnel_id)
+            .or_insert_with(|| TunnelRateLimiters::new(bytes_per_sec))
+            .clone();
+        limiters.set_bytes_per_sec(bytes_per_sec);
+        limiters
+    }
+
+    fn rate_limiters(&self, tunnel_id: u32) -> Option<TunnelRateLimiters> {
+        self.rate_limiters.get(&tunnel_id).map(|entry| entry.clone())
+    }
+
+    /// 转发给客户端数据源的流控确认需要推迟多久。
+    ///
+    /// 数据源每发一段都要等确认归还窗口，推迟确认就能把它的发送速度压到限速值，
+    /// 即使客户端版本较旧、自身不限速也有效。服务端自身是数据源时已在读取处限速，不在这里重复计算。
+    fn relay_ack_delay(
+        &self,
+        to_player_id: PlayerId,
+        tunnel_id: u32,
+        message: &ProxyMessage,
+    ) -> Duration {
+        if to_player_id == 0 {
+            return Duration::ZERO;
+        }
+        match message {
+            // 出口确认入口发来的数据：入口端是数据源（上行）
+            ProxyMessage::O2iSendDataResult(_, data_len) => self
+                .rate_limiters(tunnel_id)
+                .map_or(Duration::ZERO, |limiters| limiters.inlet.reserve(*data_len)),
+            // 入口确认出口发来的数据：出口端是数据源（下行）
+            ProxyMessage::I2oRecvDataResult(_, data_len) => self
+                .rate_limiters(tunnel_id)
+                .map_or(Duration::ZERO, |limiters| limiters.outlet.reserve(*data_len)),
+            _ => Duration::ZERO,
+        }
+    }
+
     pub async fn sync_tunnels(&self) {
         let _sync = self.sync_lock.lock().await;
         if self.shutdown.load(Ordering::Acquire) {
@@ -219,6 +267,13 @@ impl ProxyManager {
         // ── 收集阶段：持有读锁，全程同步，尽快释放 ───────────────────────────────
         let (outlet_removes, inlet_removes, outlets_to_add, inlets_to_add) = {
             let tunnels = GLOBAL_MANAGER.tunnel_manager.tunnels.read().await;
+
+            // 限速器随隧道配置更新，已删除隧道的限速器一并移除
+            self.rate_limiters
+                .retain(|id, _| tunnels.iter().any(|tunnel| tunnel.id == *id));
+            for tunnel in tunnels.iter() {
+                self.update_rate_limiters(tunnel.id, tunnel.bandwidth_limit);
+            }
 
             // 需要删除的出口 id
             let outlet_removes: Vec<u32> = self
@@ -374,9 +429,17 @@ impl ProxyManager {
                 is_compressed,
                 encryption_method,
             );
+            let rate_limiter = self
+                .rate_limiters(tunnel_id)
+                .unwrap_or_else(|| TunnelRateLimiters::new(0)).outlet;
             self.outlets.insert(
                 tunnel_id,
-                Outlet::new_with_policy(outlet_output, outlet_desc, outlet_policy),
+                Outlet::new_with_policy_and_rate_limiter(
+                    outlet_output,
+                    outlet_desc,
+                    outlet_policy,
+                    rate_limiter,
+                ),
             );
         }
 
@@ -426,7 +489,11 @@ impl ProxyManager {
                     source.clone(),
                 );
             } else {
-                let mut inlet = Inlet::new(inlet_output, inlet_desc);
+                let rate_limiter = self
+                .rate_limiters(tunnel_id)
+                .unwrap_or_else(|| TunnelRateLimiters::new(0)).inlet;
+                let mut inlet =
+                    Inlet::new(inlet_output, inlet_desc).with_rate_limiter(rate_limiter);
                 if let Err(err) = inlet
                     .start(
                         inlet_proxy_type,
@@ -472,6 +539,7 @@ impl ProxyManager {
         }
         self.inlet_status.clear();
         self.proxy_sessions.clear();
+        self.rate_limiters.clear();
     }
 
     /// 转发路径断开后终止其上的代理会话：向入口端发 O2iDisconnect，向出口端发 I2oDisconnect。
@@ -525,6 +593,30 @@ impl ProxyManager {
             tunnel_id,
             &proxy_message,
         );
+        let delay =
+            GLOBAL_MANAGER
+                .proxy_manager
+                .relay_ack_delay(to_player_id, tunnel_id, &proxy_message);
+        if delay.is_zero() {
+            Self::route_proxy_message(from_player_id, to_player_id, tunnel_id, proxy_message)
+                .await;
+        } else {
+            // 不能在这里等待：调用方可能是玩家连接的读循环，等待会卡住它的所有会话。
+            // 确认只是归还窗口，晚到或在断开之后到达都会被安全忽略。
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                Self::route_proxy_message(from_player_id, to_player_id, tunnel_id, proxy_message)
+                    .await;
+            });
+        }
+    }
+
+    async fn route_proxy_message(
+        from_player_id: PlayerId,
+        to_player_id: PlayerId,
+        tunnel_id: u32,
+        proxy_message: ProxyMessage,
+    ) {
         if to_player_id == 0 {
             if message_bridge::is_i2o_message(&proxy_message) {
                 send_input_to_outlet(&tunnel_id, proxy_message).await;
@@ -668,6 +760,7 @@ mod tests {
             is_compressed: 0,
             custom_mapping: String::new(),
             encryption_method: "None".into(),
+            bandwidth_limit: 0,
         }
     }
 
@@ -773,6 +866,34 @@ mod tests {
 
         manager.clear_tunnel_proxy_sessions(9);
         assert!(manager.proxy_sessions.is_empty());
+    }
+
+    #[test]
+    fn acks_to_client_data_sources_are_delayed_by_the_tunnel_limit() {
+        let manager = ProxyManager::new();
+        // 1 KiB/s
+        manager.update_rate_limiters(7, 1);
+        let upload_ack = ProxyMessage::O2iSendDataResult(1, 2048);
+        let download_ack = ProxyMessage::I2oRecvDataResult(1, 2048);
+
+        // 客户端数据源：确认被推迟约 2 秒（减去突发容差）
+        assert!(manager.relay_ack_delay(2, 7, &upload_ack) > Duration::from_millis(1800));
+        assert!(manager.relay_ack_delay(3, 7, &download_ack) > Duration::from_millis(1800));
+        // 两个方向互不影响：第二次上行确认继续累积
+        assert!(manager.relay_ack_delay(2, 7, &upload_ack) > Duration::from_millis(3800));
+
+        // 服务端自身是数据源时已在读取处限速
+        assert_eq!(manager.relay_ack_delay(0, 7, &upload_ack), Duration::ZERO);
+        // 数据和其它消息不推迟；未知隧道不限速
+        let data = ProxyMessage::O2iRecvData(1, vec![0; 4096].into());
+        assert_eq!(manager.relay_ack_delay(2, 7, &data), Duration::ZERO);
+        assert_eq!(manager.relay_ack_delay(2, 8, &upload_ack), Duration::ZERO);
+
+        // 改为不限速立即生效，共享同一个限速器
+        let limiters = manager.rate_limiters(7).unwrap();
+        manager.update_rate_limiters(7, 0);
+        assert_eq!(limiters.inlet.bytes_per_sec(), 0);
+        assert_eq!(manager.relay_ack_delay(2, 7, &upload_ack), Duration::ZERO);
     }
 
     #[tokio::test]

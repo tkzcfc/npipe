@@ -62,3 +62,17 @@ describe('tunnelDisplayName', () => {
     expect(tunnelDisplayName({ description: '  ', source: '1.1.1.1:80', tunnel_type: 0 })).toBe('TCP 1.1.1.1:80')
   })
 })
+
+describe('bandwidth limit in tunnel requests', () => {
+  const form = () => ({ ...defaultTunnelForm({ sender: 42, receiver: 0 }), source: '0.0.0.0:80', endpoint: '127.0.0.1:80' })
+
+  it('lets admins set a limit and omits it to use the player default', () => {
+    expect(buildTunnelRequest({ ...form(), bandwidth_limit: 2048 }, admin).bandwidth_limit).toBe(2048)
+    expect(buildTunnelRequest({ ...form(), bandwidth_limit: 0 }, admin).bandwidth_limit).toBe(0)
+    expect('bandwidth_limit' in buildTunnelRequest(form(), admin)).toBe(false)
+  })
+
+  it('never sends a limit for regular users', () => {
+    expect('bandwidth_limit' in buildTunnelRequest({ ...form(), bandwidth_limit: 2048 }, user)).toBe(false)
+  })
+})

@@ -70,6 +70,8 @@ export interface Player {
   online_time: number
   total_bytes_in: number
   total_bytes_out: number
+  /** 新建隧道默认限速（KiB/s），0 不限速；旧版服务端无此字段 */
+  default_bandwidth_limit?: number
 }
 
 export interface TrafficStatsRequest {
@@ -182,6 +184,14 @@ export interface PlayerListResponse {
 export interface PlayerAddRequest {
   username: string
   password: string
+  /** KiB/s，0 不限速 */
+  default_bandwidth_limit?: number
+}
+
+export interface PlayerBandwidthLimitUpdateRequest {
+  id: number
+  /** KiB/s，0 不限速 */
+  default_bandwidth_limit: number
 }
 
 export interface PlayerUpdateRequest {
@@ -230,6 +240,7 @@ export interface PlayerTunnelItem {
   tunnel_type: number
   role: string
   available: boolean
+  bandwidth_limit?: number
 }
 
 export interface PlayerDetail {
@@ -244,6 +255,7 @@ export interface PlayerDetail {
   online_time: number
   total_bytes_in: number
   total_bytes_out: number
+  default_bandwidth_limit?: number
   tunnels: PlayerTunnelItem[]
   recent_logins: LoginHistoryItem[]
 }
@@ -274,6 +286,8 @@ export interface Tunnel {
   sender_online: boolean
   receiver_online: boolean
   available: boolean
+  /** 带宽限速（KiB/s，每个方向分别限制），0 不限速；旧版服务端无此字段 */
+  bandwidth_limit?: number
   /** 监听状态：disabled / offline / listening / failed / unknown（旧版服务端无此字段） */
   listen_status?: 'disabled' | 'offline' | 'listening' | 'failed' | 'unknown'
   listen_error?: string
@@ -328,6 +342,8 @@ export interface TunnelMutateRequest {
   encryption_method: string
   custom_mapping: Record<string, string>
   preserve_password?: boolean
+  /** KiB/s，0 不限速。仅管理员提交；新增时省略表示使用玩家默认限速，修改时省略表示保持原值 */
+  bandwidth_limit?: number
 }
 
 export interface TunnelRemoveRequest {

@@ -25,6 +25,8 @@ import Select from '@/components/ui/Select.vue'
 import Switch from '@/components/ui/Switch.vue'
 import Segmented from '@/components/ui/Segmented.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
+import BandwidthLimitInput from '@/components/BandwidthLimitInput.vue'
+import { formatBandwidthLimit } from '@/utils/bandwidth'
 import { cn } from '@/utils/cn'
 
 const emit = defineEmits<{
@@ -43,7 +45,7 @@ const diagnosing = ref(false)
 const error = ref('')
 const step = ref(1)
 const form = ref<TunnelForm>(defaultTunnelForm())
-const formErrors = reactive({ source: '', endpoint: '' })
+const formErrors = reactive({ source: '', endpoint: '', bandwidth: '' })
 const snapshot = ref('')
 const diagnoseResult = reactive<TunnelDiagnoseResponse>({ ok: false, items: [] })
 
@@ -70,6 +72,7 @@ function openWith(next: TunnelForm, edit: boolean) {
   step.value = 1
   formErrors.source = ''
   formErrors.endpoint = ''
+  formErrors.bandwidth = ''
   clearDiagnose()
   snapshot.value = snapshotForm(next)
   visible.value = true
@@ -111,6 +114,8 @@ async function openClone(tunnel: Pick<Tunnel, 'id'>) {
     id: 0,
     enabled: true,
     description: detail.description ? `${detail.description} copy` : '',
+    // 普通用户新建的隧道由服务端套用账号默认限速
+    bandwidth_limit: authStore.isAdmin ? (detail.bandwidth_limit ?? 0) : null,
   }, false)
 }
 
@@ -129,6 +134,19 @@ function validatePath() {
   formErrors.endpoint = (!isProxyType.value && !form.value.endpoint.trim()) ? t('tunnel.validation.endpointRequired') : ''
   return !formErrors.source && !formErrors.endpoint
 }
+
+function validateOptions() {
+  formErrors.bandwidth = authStore.isAdmin && form.value.bandwidth_limit === undefined
+    ? t('bandwidth.invalid')
+    : ''
+  return !formErrors.bandwidth
+}
+
+const readonlyBandwidthText = computed(() => {
+  const limit = form.value.bandwidth_limit
+  if (limit === null || limit === undefined) return t('bandwidth.accountDefault')
+  return limit === 0 ? t('bandwidth.unlimited') : formatBandwidthLimit(limit)
+})
 
 function goNext() {
   if (step.value === 1 && !validatePath()) return
@@ -176,6 +194,7 @@ async function handleSubmit() {
     step.value = 1
     return
   }
+  if (!validateOptions()) return
   error.value = ''
   clearDiagnose()
   loading.value = true
@@ -286,6 +305,22 @@ defineExpose({ openAdd, openAddForUser, openEdit, openClone })
       </Field>
       <Switch v-model="form.is_compressed" :label="t('tunnel.compression')" />
       <Switch v-model="form.enabled" :label="t('tunnel.enabled')" />
+      <Field
+        v-if="authStore.isAdmin"
+        :label="t('bandwidth.tunnelLimit')"
+        :hint="t('bandwidth.tunnelLimitHint')"
+        :error="formErrors.bandwidth"
+      >
+        <BandwidthLimitInput
+          v-model="form.bandwidth_limit"
+          :allow-default="!isEdit"
+          :invalid="!!formErrors.bandwidth"
+          @update:model-value="formErrors.bandwidth = ''"
+        />
+      </Field>
+      <Field v-else :label="t('bandwidth.tunnelLimit')" :hint="t('bandwidth.adminOnly')">
+        <Input :model-value="readonlyBandwidthText" disabled />
+      </Field>
       <template v-if="isProxyType">
         <Field :label="t('tunnel.authUser')" :hint="t('common.optional')">
           <Input v-model="form.username" autocomplete="off" />

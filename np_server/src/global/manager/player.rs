@@ -157,6 +157,7 @@ impl PlayerManager {
         &self,
         username: &str,
         password: &str,
+        default_bandwidth_limit: u32,
     ) -> anyhow::Result<(i32, String)> {
         if !is_valid_username(username) || !is_valid_password(password) {
             return Ok((-1, "usernames may not exceed 30 characters, and passwords may not exceed 15 characters.".into()));
@@ -195,6 +196,7 @@ impl PlayerManager {
                 web_access: Set(0),
                 total_bytes_in: Set(0),
                 total_bytes_out: Set(0),
+                default_bandwidth_limit: Set(default_bandwidth_limit),
             };
 
             match new_user.insert(GLOBAL_DB_POOL.get().unwrap()).await {
@@ -293,6 +295,35 @@ impl PlayerManager {
         }
 
         Ok(())
+    }
+
+    /// 修改玩家新建隧道的默认带宽限速（KiB/s），已有隧道不受影响
+    pub async fn update_player_default_bandwidth_limit(
+        &self,
+        player_id: u32,
+        default_bandwidth_limit: u32,
+    ) -> anyhow::Result<()> {
+        let result = User::update_many()
+            .col_expr(
+                user::Column::DefaultBandwidthLimit,
+                Expr::value(default_bandwidth_limit),
+            )
+            .filter(user::Column::Id.eq(player_id))
+            .exec(GLOBAL_DB_POOL.get().unwrap())
+            .await?;
+        anyhow::ensure!(result.rows_affected == 1, "can't find user: {}", player_id);
+        Ok(())
+    }
+
+    /// 玩家新建隧道的默认带宽限速，玩家不存在时为不限速
+    pub async fn default_bandwidth_limit(&self, player_id: PlayerId) -> anyhow::Result<u32> {
+        if player_id == 0 {
+            return Ok(0);
+        }
+        Ok(User::find_by_id(player_id)
+            .one(GLOBAL_DB_POOL.get().unwrap())
+            .await?
+            .map_or(0, |user| user.default_bandwidth_limit))
     }
 
     /// 修改玩家后台访问权限

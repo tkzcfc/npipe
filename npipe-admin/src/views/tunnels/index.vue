@@ -25,6 +25,7 @@ import CopyableText from '@/components/CopyableText.vue'
 import TunnelEditorDrawer from '@/components/TunnelEditorDrawer.vue'
 import DiagnoseDialog from '@/components/DiagnoseDialog.vue'
 import TunnelReadonlyDrawer from '@/components/TunnelReadonlyDrawer.vue'
+import { formatBandwidthLimit } from '@/utils/bandwidth'
 
 const { t } = useI18n()
 const authStore = useAuthStore()
@@ -231,7 +232,7 @@ onMounted(async () => {
             <div class="flex items-start justify-between gap-3">
               <div class="min-w-0">
                 <button type="button" class="truncate text-left font-medium text-ink hover:text-accent" @click="detail?.show(item)">{{ tunnelDisplayName(item) }}</button>
-                <p class="mt-0.5 text-xs text-faint">{{ TUNNEL_TYPE_NAMES[item.tunnel_type] }} · {{ endpointName(item.receiver, item.receiver_name) }} ← {{ endpointName(item.sender, item.sender_name) }}</p>
+                <p class="mt-0.5 text-xs text-faint">{{ TUNNEL_TYPE_NAMES[item.tunnel_type] }} · {{ endpointName(item.receiver, item.receiver_name) }} ← {{ endpointName(item.sender, item.sender_name) }}<template v-if="item.bandwidth_limit"> · {{ t('bandwidth.limitShort', { value: formatBandwidthLimit(item.bandwidth_limit) }) }}</template></p>
               </div>
               <StatusBadge :tone="runtimeTone(item)" :label="runtimeLabel(item)" :title="listenTip(item)" />
             </div>
@@ -274,7 +275,7 @@ onMounted(async () => {
               <tr v-for="item in displayedTunnels" :key="item.id" class="border-b border-line last:border-0 hover:bg-canvas/80">
                 <td class="px-4 py-3.5">
                   <button type="button" class="truncate text-left font-medium text-ink hover:text-accent" :title="tunnelDisplayName(item)" @click="detail?.show(item)">{{ tunnelDisplayName(item) }}</button>
-                  <p class="mt-0.5 text-xs text-faint">{{ TUNNEL_TYPE_NAMES[item.tunnel_type] }} · {{ endpointName(item.receiver, item.receiver_name) }} ← {{ endpointName(item.sender, item.sender_name) }}</p>
+                  <p class="mt-0.5 text-xs text-faint">{{ TUNNEL_TYPE_NAMES[item.tunnel_type] }} · {{ endpointName(item.receiver, item.receiver_name) }} ← {{ endpointName(item.sender, item.sender_name) }}<template v-if="item.bandwidth_limit"> · {{ t('bandwidth.limitShort', { value: formatBandwidthLimit(item.bandwidth_limit) }) }}</template></p>
                 </td>
                 <td class="px-4 py-3.5">
                   <StatusBadge :tone="runtimeTone(item)" :label="runtimeLabel(item)" />

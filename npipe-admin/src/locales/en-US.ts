@@ -215,6 +215,7 @@ export default {
       reset_player_password: 'Reset password',
       update_player_status: 'Update user status',
       update_player_web_access: 'Update console access',
+      update_player_bandwidth_limit: 'Update default tunnel bandwidth limit',
       kick_player: 'Kick user',
       add_tunnel: 'Add tunnel',
       remove_tunnel: 'Delete tunnel',
@@ -471,6 +472,22 @@ export default {
       description: 'Description',
       actions: 'Actions',
     },
+  },
+
+  bandwidth: {
+    tunnelLimit: 'Bandwidth limit',
+    tunnelLimitHint: 'Applies to upload and download separately. Changes take effect on existing connections immediately.',
+    playerDefault: 'Default tunnel limit',
+    playerDefaultHint: 'Used as the default for tunnels this user creates. Changing it does not affect existing tunnels.',
+    editPlayerDefault: 'Set default limit',
+    usePlayerDefault: "Use the user's default",
+    accountDefault: "Uses the account's default limit",
+    adminOnly: 'Set by an administrator',
+    unlimited: 'Unlimited',
+    custom: 'Custom',
+    amountPlaceholder: 'Limit',
+    invalid: 'Enter a limit greater than 0',
+    limitShort: 'Limit {value}',
   },
 
   error: {

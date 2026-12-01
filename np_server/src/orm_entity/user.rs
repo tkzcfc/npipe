@@ -14,6 +14,8 @@ pub struct Model {
     pub web_access: u8,
     pub total_bytes_in: i64,
     pub total_bytes_out: i64,
+    /// 新建隧道默认带宽限速（KiB/s），0 表示不限速
+    pub default_bandwidth_limit: u32,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

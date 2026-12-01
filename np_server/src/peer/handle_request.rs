@@ -404,6 +404,7 @@ mod tests {
             web_access: Set(0),
             total_bytes_in: Set(0),
             total_bytes_out: Set(0),
+            default_bandwidth_limit: Set(0),
         }
         .insert(&db)
         .await

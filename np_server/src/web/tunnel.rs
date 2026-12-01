@@ -1,7 +1,8 @@
 use super::list_query::{self, TunnelMatchInput};
 use super::proto;
 use super::support::{
-    auth_context, bool_text, forbidden_response, player_online, record_operation, AuthContext,
+    auth_context, bandwidth_limit_text, bool_text, forbidden_response, player_online,
+    record_operation, AuthContext,
 };
 use crate::global::manager::GLOBAL_MANAGER;
 use crate::global::GLOBAL_DB_POOL;
@@ -170,6 +171,7 @@ pub(super) async fn tunnel_list(
             sender_online,
             receiver_online,
             available,
+            bandwidth_limit: data.bandwidth_limit,
             listen_status: listen_status.to_owned(),
             listen_error,
         });
@@ -189,6 +191,15 @@ fn user_tunnel_allowed(auth: &AuthContext, sender: u32, receiver: u32) -> bool {
         || auth
             .user_id
             .is_some_and(|user_id| sender == user_id && (receiver == 0 || receiver == user_id))
+}
+
+/// 隧道所属玩家：普通用户创建的隧道 sender 就是自己；sender 为服务端时归 receiver。
+fn tunnel_owner(sender: u32, receiver: u32) -> u32 {
+    if sender != 0 {
+        sender
+    } else {
+        receiver
+    }
 }
 
 async fn user_can_manage_tunnel(auth: &AuthContext, tunnel_id: u32) -> bool {
@@ -251,6 +262,7 @@ pub(super) async fn tunnel_detail(
                 sender_online: false,
                 receiver_online: false,
                 available: false,
+                bandwidth_limit: data.bandwidth_limit,
             }
         });
     let tunnel = if let Some(mut tunnel) = tunnel {
@@ -321,6 +333,15 @@ pub(super) async fn add_tunnel(
     if !user_tunnel_allowed(&auth, req.sender, req.receiver) {
         return Ok(forbidden_response());
     }
+    // 只有管理员能指定限速；其余情况使用隧道所属玩家的默认限速
+    let bandwidth_limit = match req.bandwidth_limit {
+        Some(limit) if auth.role == "admin" => limit,
+        _ => GLOBAL_MANAGER
+            .player_manager
+            .default_bandwidth_limit(tunnel_owner(req.sender, req.receiver))
+            .await
+            .map_err(|err| actix_web::error::ErrorInternalServerError(err.to_string()))?,
+    };
     let mut new_tunnel = tunnel::Model {
         source: req.source,
         endpoint: req.endpoint,
@@ -335,6 +356,7 @@ pub(super) async fn add_tunnel(
         is_compressed: req.is_compressed,
         custom_mapping: serde_json::to_string(&req.custom_mapping).map_or("".to_string(), |x| x),
         encryption_method: req.encryption_method,
+        bandwidth_limit,
     };
     let source = new_tunnel.source.clone();
     match GLOBAL_MANAGER
@@ -429,6 +451,12 @@ fn build_tunnel_update_detail(old: &tunnel::Model, new: &tunnel::Model) -> Strin
         &old.description,
         &new.description,
     );
+    push_change(
+        &mut changes,
+        "bandwidth limit",
+        bandwidth_limit_text(old.bandwidth_limit),
+        bandwidth_limit_text(new.bandwidth_limit),
+    );
 
     if changes.is_empty() {
         "no changes".to_owned()
@@ -456,6 +484,10 @@ fn build_tunnel_snapshot(tunnel: &tunnel::Model) -> String {
         ),
         format!("compression: {}", bool_text(tunnel.is_compressed == 1)),
         format!("encryption: {}", tunnel.encryption_method),
+        format!(
+            "bandwidth limit: {}",
+            bandwidth_limit_text(tunnel.bandwidth_limit)
+        ),
     ];
 
     if !tunnel.custom_mapping.is_empty() && tunnel.custom_mapping != "{}" {
@@ -489,6 +521,11 @@ pub(super) async fn update_tunnel(
         .iter()
         .find(|item| item.id == req.id)
         .cloned();
+    // 只有管理员能修改限速，其余情况保持原值
+    let bandwidth_limit = match req.bandwidth_limit {
+        Some(limit) if auth.role == "admin" => limit,
+        _ => old_tunnel.as_ref().map_or(0, |old| old.bandwidth_limit),
+    };
     let new_tunnel = tunnel::Model {
         source: req.source,
         endpoint: req.endpoint,
@@ -503,6 +540,7 @@ pub(super) async fn update_tunnel(
         is_compressed: req.is_compressed,
         custom_mapping: serde_json::to_string(&req.custom_mapping).map_or("".to_string(), |x| x),
         encryption_method: req.encryption_method,
+        bandwidth_limit,
     };
     let mut log_tunnel = new_tunnel.clone();
     if req.preserve_password.unwrap_or(false) && log_tunnel.password.is_empty() {

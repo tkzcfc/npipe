@@ -6,6 +6,7 @@ use dashmap::DashMap;
 use log::{debug, error, info, warn};
 use np_base::proxy::inlet::{Inlet, InletDataEx, InletProxyType};
 use np_base::proxy::outlet::{Outlet, OutletPolicy};
+use np_base::proxy::rate_limit::{kib_to_bytes_per_sec, TunnelRateLimiters};
 use np_base::proxy::{OutputFuncType, ProxyMessage};
 use np_proto::class_def::{Tunnel, TunnelPoint};
 use np_proto::client_server::{InletStatusNtf, LoginReq};
@@ -51,6 +52,8 @@ where
     pub inlet_configs: HashMap<u32, Tunnel>,
     /// 服务端下发的隧道快照，key 为隧道 ID。
     pub tunnels: HashMap<u32, Tunnel>,
+    /// 隧道限速器，key 为隧道 ID。限速变化时原地更新，不重建入口出口。
+    pub rate_limiters: HashMap<u32, TunnelRateLimiters>,
     /// 服务端是否支持接收入口状态上报（旧服务端不支持，发送会导致断线）。
     pub support_inlet_status: bool,
 }
@@ -421,6 +424,17 @@ where
 
     /// 根据隧道列表同步入口和出口。
     pub async fn sync_tunnels(&mut self, tunnels: &[Tunnel]) {
+        // 更新限速器；正在运行的会话共享限速器，速率立即生效
+        self.rate_limiters
+            .retain(|id, _| tunnels.iter().any(|tunnel| tunnel.id == *id));
+        for tunnel in tunnels {
+            let bytes_per_sec = kib_to_bytes_per_sec(tunnel.bandwidth_limit);
+            self.rate_limiters
+                .entry(tunnel.id)
+                .or_insert_with(|| TunnelRateLimiters::new(bytes_per_sec))
+                .set_bytes_per_sec(bytes_per_sec);
+        }
+
         // 收集无效的出口
         let keys_to_remove: Vec<u32> = self
             .outlets
@@ -456,7 +470,10 @@ where
                     id == tunnel.id
                         && tunnel.enabled
                         && tunnel.receiver == self.player_id
-                        && self.inlet_configs.get(&id) == Some(tunnel)
+                        && self
+                            .inlet_configs
+                            .get(&id)
+                            .is_some_and(|config| same_inlet_config(config, tunnel))
                 })
             })
             .map(|entry| *entry.key())
@@ -529,9 +546,15 @@ where
                     tunnel.encryption_method.clone(),
                 );
                 debug!("+ outlet({outlet_desc})");
+                let rate_limiter = self.tunnel_rate_limiters(tunnel_id).outlet;
                 self.outlets.insert(
                     tunnel_id,
-                    Outlet::new_with_policy(outlet_output, outlet_desc, outlet_policy),
+                    Outlet::new_with_policy_and_rate_limiter(
+                        outlet_output,
+                        outlet_desc,
+                        outlet_policy,
+                        rate_limiter,
+                    ),
                 );
             }
         }
@@ -592,7 +615,9 @@ where
                         tunnel.tunnel_type, source
                     );
                 } else {
-                    let mut inlet = Inlet::new(inlet_output, inlet_description(tunnel));
+                    let rate_limiter = self.tunnel_rate_limiters(tunnel_id).inlet;
+                    let mut inlet = Inlet::new(inlet_output, inlet_description(tunnel))
+                        .with_rate_limiter(rate_limiter);
                     if let Err(err) = inlet
                         .start(
                             inlet_proxy_type,
@@ -617,6 +642,13 @@ where
                 }
             }
         }
+    }
+
+    fn tunnel_rate_limiters(&self, tunnel_id: u32) -> TunnelRateLimiters {
+        self.rate_limiters
+            .get(&tunnel_id)
+            .cloned()
+            .unwrap_or_else(|| TunnelRateLimiters::new(0))
     }
 
     /// 向服务端上报入口监听结果（仅当服务端声明支持时）。
@@ -688,6 +720,13 @@ fn fmt_point(point: &Option<TunnelPoint>) -> String {
         Some(p) => p.addr.to_string(),
         None => "none".to_string(),
     }
+}
+
+/// 入口配置是否相同；限速由共享限速器原地生效，不算配置变化。
+fn same_inlet_config(running: &Tunnel, tunnel: &Tunnel) -> bool {
+    let mut running = running.clone();
+    running.bandwidth_limit = tunnel.bandwidth_limit;
+    running == *tunnel
 }
 
 fn outlet_description(tunnel: &Tunnel) -> String {
@@ -774,6 +813,7 @@ mod tests {
                 inlets: Arc::new(DashMap::new()),
                 inlet_configs: HashMap::new(),
                 tunnels: HashMap::new(),
+                rate_limiters: HashMap::new(),
                 support_inlet_status: false,
             },
             cleanup,
@@ -849,6 +889,59 @@ mod tests {
         }
 
         session.sync_tunnels(&[]).await;
+        session.transport.request_shutdown();
+        cleanup.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bandwidth_limit_changes_update_runtime_in_place() {
+        let (mut session, cleanup, _peer) = session();
+        let mut inlet_config = tunnel();
+        inlet_config.bandwidth_limit = 100;
+        let mut outlet_config = tunnel();
+        outlet_config.id = 8;
+        outlet_config.sender = session.player_id;
+        outlet_config.receiver = 2;
+        outlet_config.bandwidth_limit = 100;
+        session
+            .sync_tunnels(&[inlet_config.clone(), outlet_config.clone()])
+            .await;
+        let outlet = session.outlets.get(&outlet_config.id).unwrap().clone();
+        let limiters = session.rate_limiters.get(&inlet_config.id).unwrap().clone();
+        assert_eq!(limiters.inlet.bytes_per_sec(), 100 * 1024);
+
+        inlet_config.bandwidth_limit = 0;
+        outlet_config.bandwidth_limit = 200;
+        session
+            .sync_tunnels(&[inlet_config.clone(), outlet_config.clone()])
+            .await;
+        // 入口出口都没有重建，限速器原地更新
+        assert!(Arc::ptr_eq(
+            &outlet,
+            &session.outlets.get(&outlet_config.id).unwrap()
+        ));
+        assert!(session.inlets.contains_key(&inlet_config.id));
+        assert_eq!(
+            session.inlet_configs.get(&inlet_config.id).unwrap().bandwidth_limit,
+            100
+        );
+        assert_eq!(limiters.inlet.bytes_per_sec(), 0);
+        assert_eq!(
+            session.rate_limiters[&outlet_config.id].outlet.bytes_per_sec(),
+            200 * 1024
+        );
+
+        // 其它配置变化仍然重建入口
+        inlet_config.password = "changed".into();
+        session.sync_tunnels(&[inlet_config.clone()]).await;
+        assert_eq!(
+            session.inlet_configs.get(&inlet_config.id),
+            Some(&inlet_config)
+        );
+        assert!(!session.rate_limiters.contains_key(&outlet_config.id));
+
+        session.sync_tunnels(&[]).await;
+        assert!(session.rate_limiters.is_empty());
         session.transport.request_shutdown();
         cleanup.await.unwrap();
     }

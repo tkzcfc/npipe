@@ -9,6 +9,7 @@ import type {
   PlayerResetPasswordRequest,
   PlayerStatusUpdateRequest,
   PlayerWebAccessUpdateRequest,
+  PlayerBandwidthLimitUpdateRequest,
   PlayerRemoveRequest,
   KickPlayerRequest,
   PlayerDetailRequest,
@@ -40,6 +41,9 @@ export const playerApi = {
   },
   updateWebAccess(data: PlayerWebAccessUpdateRequest) {
     return request.post<GeneralResponse>('/api/update_player_web_access', data)
+  },
+  updateBandwidthLimit(data: PlayerBandwidthLimitUpdateRequest) {
+    return request.post<GeneralResponse>('/api/update_player_bandwidth_limit', data)
   },
   remove(data: PlayerRemoveRequest) {
     return request.post<GeneralResponse>('/api/remove_player', data)

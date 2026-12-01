@@ -42,4 +42,6 @@ message Tunnel {
     string encryption_method = 11;
     // 自定义域名映射关系
     map<string, string> custom_mapping = 12;
+    // 带宽限速（KiB/s，每个方向分别限制），0 表示不限速
+    uint32 bandwidth_limit = 13;
 }

@@ -246,6 +246,7 @@ mod tests {
             is_compressed: 1,
             custom_mapping: String::new(),
             encryption_method: "None".into(),
+            bandwidth_limit: 0,
         }
     }
 

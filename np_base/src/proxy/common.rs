@@ -1,5 +1,6 @@
 use crate::net::WriterMessage;
 use crate::proxy::crypto::EncryptionMethod;
+use crate::proxy::rate_limit::RateLimiter;
 use crate::proxy::{crypto, OutputFuncType, ProxyMessage};
 use anyhow::anyhow;
 use bytes::Bytes;
@@ -8,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use tokio::sync::mpsc::{Receiver, UnboundedSender};
 use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 
 // 输入通道发送端类型
 pub type InputSenderType = UnboundedSender<WriterMessage>;
@@ -34,6 +36,7 @@ impl std::error::Error for PeerClosed {}
 pub struct FlowController {
     read_semaphore: Arc<Semaphore>,
     max_bytes: usize,
+    closed: CancellationToken,
 }
 
 impl FlowController {
@@ -41,6 +44,7 @@ impl FlowController {
         Self {
             read_semaphore: Arc::new(Semaphore::new(max_bytes)),
             max_bytes,
+            closed: CancellationToken::new(),
         }
     }
 
@@ -64,6 +68,7 @@ impl FlowController {
     /// 对端已断开，不会再归还许可：唤醒正在等待的发送方，之后的申请立即失败。
     pub fn close(&self) {
         self.read_semaphore.close();
+        self.closed.cancel();
     }
 
     // 写入成功后释放读取许可。释放数量与申请时相同，避免超大包把 permit 撑过上限。
@@ -90,6 +95,8 @@ pub struct SessionCommonInfo {
     pub encryption_key: Arc<Vec<u8>>,
     // 流量控制器
     pub flow_controller: FlowController,
+    // 本方向的隧道限速器，同一隧道的会话共享
+    pub rate_limiter: Arc<RateLimiter>,
 }
 
 impl SessionCommonInfo {
@@ -104,6 +111,27 @@ impl SessionCommonInfo {
             encryption_method,
             encryption_key: Arc::new(encryption_key),
             flow_controller: FlowController::new(4 * 1024 * 1024), // 默认最大4MB未处理数据
+            rate_limiter: RateLimiter::unlimited(),
+        }
+    }
+
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<RateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
+    }
+
+    /// 按隧道限速等待，`len` 为读到的原始数据长度。
+    ///
+    /// 必须在持有会话锁之前调用，否则等待期间同一会话的反方向数据也会被卡住。
+    /// 对端关闭会打断等待并返回 PeerClosed。
+    pub async fn throttle(&self, len: usize) -> Result<(), PeerClosed> {
+        let delay = self.rate_limiter.reserve(len);
+        if delay.is_zero() {
+            return Ok(());
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => Ok(()),
+            _ = self.flow_controller.closed.cancelled() => Err(PeerClosed),
         }
     }
 

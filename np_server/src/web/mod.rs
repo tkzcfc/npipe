@@ -137,6 +137,10 @@ pub async fn run_http_server(
                 web::resource("/api/update_player_web_access")
                     .route(web::post().to(player::update_player_web_access)),
             )
+            .service(
+                web::resource("/api/update_player_bandwidth_limit")
+                    .route(web::post().to(player::update_player_bandwidth_limit)),
+            )
             .service(web::resource("/api/kick_player").route(web::post().to(player::kick_player)))
             .service(
                 web::resource("/api/player_detail").route(web::post().to(player::player_detail)),

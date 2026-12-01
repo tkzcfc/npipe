@@ -141,3 +141,12 @@ pub(super) fn bool_text(value: bool) -> &'static str {
         "disabled"
     }
 }
+
+/// 操作日志中的限速文本，单位 KiB/s
+pub(super) fn bandwidth_limit_text(kib_per_sec: u32) -> String {
+    if kib_per_sec == 0 {
+        "unlimited".to_owned()
+    } else {
+        format!("{kib_per_sec} KiB/s")
+    }
+}

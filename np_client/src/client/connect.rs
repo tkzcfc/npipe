@@ -395,6 +395,7 @@ where
         inlets: Arc::new(DashMap::new()),
         inlet_configs: HashMap::new(),
         tunnels: HashMap::new(),
+        rate_limiters: HashMap::new(),
         support_inlet_status: false,
     };
 

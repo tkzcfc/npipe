@@ -52,6 +52,9 @@ pub struct Tunnel {
         ::prost::alloc::string::String,
         ::prost::alloc::string::String,
     >,
+    /// 带宽限速（KiB/s，每个方向分别限制），0 表示不限速
+    #[prost(uint32, tag = "13")]
+    pub bandwidth_limit: u32,
 }
 /// 通道类型
 #[cfg_attr(feature = "serde-serialize", derive(serde::Serialize, serde::Deserialize))]

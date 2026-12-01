@@ -35,6 +35,8 @@ import Pagination from '@/components/ui/Pagination.vue'
 import CopyableText from '@/components/CopyableText.vue'
 import TunnelEditorDrawer from '@/components/TunnelEditorDrawer.vue'
 import TunnelReadonlyDrawer from '@/components/TunnelReadonlyDrawer.vue'
+import BandwidthLimitInput from '@/components/BandwidthLimitInput.vue'
+import { formatBandwidthLimit } from '@/utils/bandwidth'
 import DiagnoseDialog from '@/components/DiagnoseDialog.vue'
 
 use([CanvasRenderer, LineChart, GridComponent, LegendComponent, TooltipComponent])
@@ -350,9 +352,14 @@ const renameForm = reactive({ id: 0, username: '' })
 const passwordForm = reactive({ id: 0, password: '' })
 const renameError = ref('')
 const passwordError = ref('')
+const bandwidthOpen = ref(false)
+const bandwidthLoading = ref(false)
+const bandwidthValue = ref<number | null | undefined>(0)
+const bandwidthError = ref('')
 const renameDirty = computed(() => renameOpen.value && renameForm.username !== (player.value?.username ?? ''))
 const passwordDirty = computed(() => passwordOpen.value && !!passwordForm.password)
-const unsaved = computed(() => renameDirty.value || passwordDirty.value)
+const bandwidthDirty = computed(() => bandwidthOpen.value && bandwidthValue.value !== (player.value?.default_bandwidth_limit ?? 0))
+const unsaved = computed(() => renameDirty.value || passwordDirty.value || bandwidthDirty.value)
 const { confirmDiscard } = useUnsavedGuard(unsaved, () => t('common.unsavedLeave'))
 function onRenameOpen(next: boolean) {
   if (!next && !confirmDiscard()) return
@@ -361,6 +368,46 @@ function onRenameOpen(next: boolean) {
 function onPasswordOpen(next: boolean) {
   if (!next && !confirmDiscard()) return
   passwordOpen.value = next
+}
+
+function onBandwidthOpen(next: boolean) {
+  if (!next && !confirmDiscard()) return
+  bandwidthOpen.value = next
+}
+
+function openBandwidth() {
+  if (!player.value || !authStore.isAdmin) return
+  bandwidthValue.value = player.value.default_bandwidth_limit ?? 0
+  bandwidthError.value = ''
+  bandwidthOpen.value = true
+}
+
+async function handleBandwidth() {
+  if (bandwidthLoading.value || !player.value) return
+  const value = bandwidthValue.value
+  if (typeof value !== 'number') {
+    bandwidthError.value = t('bandwidth.invalid')
+    return
+  }
+  bandwidthLoading.value = true
+  try {
+    const res = await playerApi.updateBandwidthLimit({ id: player.value.id, default_bandwidth_limit: value })
+    if (res.data.code === 0) {
+      toast.success(t('player.saveSuccess'))
+      bandwidthOpen.value = false
+      loadDetail()
+    } else {
+      toast.error(messageFromResult(res.data, t, t('common.failed')))
+    }
+  } catch (err) {
+    toast.error(messageFromUnknown(err, t, t('common.failed')))
+  } finally {
+    bandwidthLoading.value = false
+  }
+}
+
+function bandwidthText(kib: number | undefined) {
+  return kib ? formatBandwidthLimit(kib) : t('bandwidth.unlimited')
 }
 
 function openRename() {
@@ -597,12 +644,14 @@ onMounted(loadDetail)
               <div><dt class="text-faint">{{ t('player.table.protocol') }}</dt><dd>{{ player.connection_protocol || '—' }}</dd></div>
               <div><dt class="text-faint">{{ t('player.table.onlineTime') }}</dt><dd>{{ player.online ? formatDateTime(player.online_time) : '—' }}</dd></div>
               <div><dt class="text-faint">{{ t('player.totalTransferTraffic') }}</dt><dd class="tabular">{{ formatBytes(player.total_bytes_in) }} / {{ formatBytes(player.total_bytes_out) }}</dd></div>
+              <div v-if="player.default_bandwidth_limit !== undefined"><dt class="text-faint">{{ t('bandwidth.playerDefault') }}</dt><dd>{{ bandwidthText(player.default_bandwidth_limit) }}</dd></div>
             </dl>
           </div>
           <div class="flex flex-wrap gap-2">
             <Button v-if="authStore.isAdmin" size="sm" @click="openRename">{{ t('player.rename') }}</Button>
             <Button size="sm" @click="openPassword">{{ t('player.resetPassword') }}</Button>
             <Button v-if="authStore.isAdmin" size="sm" @click="handleToggleStatus">{{ player.enabled ? t('player.disable') : t('player.enable') }}</Button>
+            <Button v-if="authStore.isAdmin && player.default_bandwidth_limit !== undefined" size="sm" @click="openBandwidth">{{ t('bandwidth.editPlayerDefault') }}</Button>
             <Button v-if="authStore.isAdmin" size="sm" @click="handleToggleWebAccess">{{ player.web_access ? t('player.revokeWebAccess') : t('player.grantWebAccess') }}</Button>
             <Button v-if="authStore.isAdmin && player.online" size="sm" @click="handleKick">{{ t('player.kick') }}</Button>
             <Button v-if="authStore.isAdmin" size="sm" variant="danger" @click="handleRemove">{{ t('player.delete') }}</Button>
@@ -644,7 +693,10 @@ onMounted(loadDetail)
                   <td class="px-4 py-3">
                     <button type="button" class="text-left font-medium text-ink hover:text-accent" @click="detailDrawer?.show(item)">{{ tunnelDisplayName(item) }}</button>
                   </td>
-                  <td class="px-4 py-3">{{ TUNNEL_TYPE_NAMES[item.tunnel_type] ?? item.tunnel_type }} · {{ tunnelRole(associatedRole(item)) }}</td>
+                  <td class="px-4 py-3">
+                    {{ TUNNEL_TYPE_NAMES[item.tunnel_type] ?? item.tunnel_type }} · {{ tunnelRole(associatedRole(item)) }}
+                    <p v-if="item.bandwidth_limit" class="text-xs text-faint">{{ t('bandwidth.limitShort', { value: formatBandwidthLimit(item.bandwidth_limit) }) }}</p>
+                  </td>
                   <td class="px-4 py-3"><CopyableText :value="item.source" /></td>
                   <td class="px-4 py-3"><CopyableText :value="item.endpoint" /></td>
                   <td class="px-4 py-3">
@@ -741,6 +793,16 @@ onMounted(loadDetail)
       <template #footer>
         <Button variant="secondary" :disabled="renameLoading" @click="onRenameOpen(false)">{{ t('common.cancel') }}</Button>
         <Button variant="primary" :loading="renameLoading" @click="handleRename">{{ t('common.save') }}</Button>
+      </template>
+    </Dialog>
+
+    <Dialog :open="bandwidthOpen" :title="t('bandwidth.editPlayerDefault')" @update:open="onBandwidthOpen">
+      <Field :label="t('bandwidth.playerDefault')" :hint="t('bandwidth.playerDefaultHint')" :error="bandwidthError">
+        <BandwidthLimitInput v-model="bandwidthValue" :invalid="!!bandwidthError" @update:model-value="bandwidthError = ''" />
+      </Field>
+      <template #footer>
+        <Button variant="secondary" :disabled="bandwidthLoading" @click="onBandwidthOpen(false)">{{ t('common.cancel') }}</Button>
+        <Button variant="primary" :loading="bandwidthLoading" @click="handleBandwidth">{{ t('common.save') }}</Button>
       </template>
     </Dialog>
 

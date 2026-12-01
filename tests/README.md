@@ -79,6 +79,14 @@ python3 tests/traffic_shutdown_test.py
 
 前者验证并发创建、改名只有一个成功者及数据库唯一约束；后者验证 SIGTERM 后内存流量准确写入用户累计值和小时统计，并覆盖无流量及无监听配置的退出。代理握手超时、HTTP/SOCKS5 合包数据、固定隧道目标校验、异常 UDP 消息与流控额度回收由 `cargo test --workspace` 覆盖。
 
+隧道限速回归：给出口端用户设置默认限速后不带限速创建一条客户端到客户端的隧道，检查隧道继承了默认值、修改用户默认值不影响已有隧道；再建一条两端都在服务端的隧道。分别在目标端和用户端测上行、下行速度，要求接近限速值；最后在传输中修改隧道限速，要求同一连接不中断并按新速率传输。`--client-bin` 指向不支持限速的旧版客户端时加 `--warmup-mib 5`：旧客户端只靠服务端推迟流控确认来限速，每个会话的第一个 4 MiB 窗口不受限。
+
+```bash
+cargo build -p np_server -p np_client
+python3 tests/bandwidth_limit_test.py
+python3 tests/bandwidth_limit_test.py --transport kcp --limit-kib 1024
+```
+
 ### 0.2 管理后台列表查询接口测试
 
 在隔离的临时 SQLite 与 loopback 端口上启动 `np_server`，覆盖用户/隧道列表的全量搜索、筛选、分页、权限隔离与 `query_version` 兼容。不会使用或修改项目根目录的 `data.db`。
@@ -237,6 +245,7 @@ python proxy_tester.py -v
 | `proxy_stress.py` | 代理多连接压力测试（自动启动全套环境）    |
 | `account_consistency_test.py` | 隔离服务器上的账号并发与用户名唯一约束 |
 | `traffic_shutdown_test.py` | 正常停服时流量持久化及退出行为 |
+| `bandwidth_limit_test.py` | 隧道限速：默认值继承、上下行速率、运行中修改 |
 | `tester_tcp.py`   | TCP 隧道测试逻辑                 |
 | `tester_udp.py`   | UDP 隧道测试逻辑                 |
 | `tester_socks5.py`| SOCKS5 代理测试逻辑（手动实现协议握手）   |

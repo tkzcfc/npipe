@@ -3,6 +3,7 @@ use crate::net::{net_session, udp_session, udp_socket, SendMessageFuncType, Writ
 use crate::proxy::common::{InputSenderType, SessionCommonInfo};
 use crate::proxy::crypto::get_method;
 use crate::proxy::inlet::InletProxyType;
+use crate::proxy::rate_limit::RateLimiter;
 use crate::proxy::ProxyMessage;
 use crate::proxy::{common, OutputFuncType};
 use anyhow::anyhow;
@@ -66,6 +67,8 @@ pub struct Outlet {
     stopping: AtomicBool,
     /// stop() 等会话关闭完成后再取消，期间输出循环继续把断开通知转发给对端。
     output_done: CancellationToken,
+    /// 出口读取方向的限速器
+    rate_limiter: Arc<RateLimiter>,
 }
 
 /// Immutable settings used to validate connect requests at the outlet boundary.
@@ -141,7 +144,12 @@ impl OutletPolicy {
 
 impl Outlet {
     pub fn new(on_output_callback: OutputFuncType, description: String) -> Arc<Self> {
-        Self::build(on_output_callback, description, None)
+        Self::build(
+            on_output_callback,
+            description,
+            None,
+            RateLimiter::unlimited(),
+        )
     }
 
     pub fn new_with_policy(
@@ -149,13 +157,29 @@ impl Outlet {
         description: String,
         policy: OutletPolicy,
     ) -> Arc<Self> {
-        Self::build(on_output_callback, description, Some(policy))
+        Self::build(
+            on_output_callback,
+            description,
+            Some(policy),
+            RateLimiter::unlimited(),
+        )
+    }
+
+    /// 带共享限速器创建出口；速率之后可通过限速器本身修改。
+    pub fn new_with_policy_and_rate_limiter(
+        on_output_callback: OutputFuncType,
+        description: String,
+        policy: OutletPolicy,
+        rate_limiter: Arc<RateLimiter>,
+    ) -> Arc<Self> {
+        Self::build(on_output_callback, description, Some(policy), rate_limiter)
     }
 
     fn build(
         on_output_callback: OutputFuncType,
         description: String,
         policy: Option<OutletPolicy>,
+        rate_limiter: Arc<RateLimiter>,
     ) -> Arc<Self> {
         let (notify_shutdown, receiver_shutdown) = broadcast::channel::<()>(1);
         let (input_tx, input_rx) = mpsc::unbounded_channel();
@@ -175,6 +199,7 @@ impl Outlet {
             connect_permits: Arc::new(Semaphore::new(MAX_OUTLET_CONNECTIONS)),
             stopping: AtomicBool::new(false),
             output_done: CancellationToken::new(),
+            rate_limiter,
         });
 
         let outlet_cloned = outlet.clone();
@@ -304,6 +329,7 @@ impl Outlet {
                 let output = self.output.clone();
                 let session_count = self.session_count.clone();
                 let all_sessions_closed = self.all_sessions_closed.clone();
+                let rate_limiter = self.rate_limiter.clone();
                 let Some(permit) = self.connect_permits.clone().try_acquire_owned().ok() else {
                     let _ = self
                         .output
@@ -357,6 +383,7 @@ impl Outlet {
                         all_sessions_closed,
                         permit,
                         pending,
+                        rate_limiter,
                     );
                     let result = select! {
                         biased;
@@ -563,6 +590,7 @@ impl Outlet {
         all_sessions_closed: Arc<Notify>,
         connect_permit: OwnedSemaphorePermit,
         pending: PendingConnection,
+        rate_limiter: Arc<RateLimiter>,
     ) -> anyhow::Result<()> {
         if session_info_map.contains_key(&session_id) {
             return Err(anyhow!("repeated connection: session_id:{session_id}"));
@@ -571,7 +599,8 @@ impl Outlet {
         let encryption_method = get_method(&encryption_method);
         let encryption_key = BASE64_STANDARD.decode(encryption_key.as_bytes())?;
         let common_info =
-            SessionCommonInfo::new(false, is_compressed, encryption_method, encryption_key);
+            SessionCommonInfo::new(false, is_compressed, encryption_method, encryption_key)
+                .with_rate_limiter(rate_limiter);
 
         let connect_with_tcp = match &tunnel_type {
             InletProxyType::UDP => false,
@@ -804,6 +833,7 @@ impl SessionDelegate for OutletSession {
     }
 
     async fn on_recv_frame(&mut self, frame: Bytes) -> anyhow::Result<()> {
+        self.common_data.throttle(frame.len()).await?;
         let encoded = self
             .common_data
             .encode_data_and_limiting(frame) // Bytes 直接传入，无需 to_vec()
@@ -820,6 +850,7 @@ impl SessionDelegate for OutletSession {
         peer_addr: SocketAddr,
     ) -> anyhow::Result<()> {
         if self.tunnel_type.is_socks5() {
+            self.common_data.throttle(frame.len()).await?;
             let encoded = self
                 .common_data
                 .encode_data_and_limiting(frame) // Bytes 直接传入，无需 to_vec()

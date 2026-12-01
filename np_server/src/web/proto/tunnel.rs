@@ -47,6 +47,8 @@ pub struct TunnelListItem {
     pub sender_online: bool,
     pub receiver_online: bool,
     pub available: bool,
+    /// 带宽限速（KiB/s，每个方向分别限制），0 表示不限速
+    pub bandwidth_limit: u32,
     /// 监听状态：disabled / offline / listening / failed / unknown
     pub listen_status: String,
     /// 监听失败原因
@@ -78,6 +80,8 @@ pub struct TunnelDetailItem {
     pub sender_online: bool,
     pub receiver_online: bool,
     pub available: bool,
+    /// 带宽限速（KiB/s），0 表示不限速
+    pub bandwidth_limit: u32,
 }
 
 /// 通道详情回复
@@ -150,6 +154,9 @@ pub struct TunnelAddReq {
     pub is_compressed: u8,
     pub encryption_method: String,
     pub custom_mapping: HashMap<String, String>,
+    /// 带宽限速（KiB/s，0 = 不限速）。仅管理员可指定；缺省时取隧道所属玩家的默认限速。
+    #[serde(default)]
+    pub bandwidth_limit: Option<u32>,
 }
 
 /// 修改通道请求
@@ -169,4 +176,7 @@ pub struct TunnelUpdateReq {
     pub encryption_method: String,
     pub custom_mapping: HashMap<String, String>,
     pub preserve_password: Option<bool>,
+    /// 带宽限速（KiB/s，0 = 不限速）。仅管理员可修改；缺省时保持原值。
+    #[serde(default)]
+    pub bandwidth_limit: Option<u32>,
 }

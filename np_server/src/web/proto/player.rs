@@ -34,6 +34,8 @@ pub struct PlayerListItem {
     pub online_time: i64,
     pub total_bytes_in: i64,
     pub total_bytes_out: i64,
+    /// 新建隧道默认带宽限速（KiB/s），0 表示不限速
+    pub default_bandwidth_limit: u32,
 }
 
 /// 玩家列表回复
@@ -57,6 +59,9 @@ pub struct PlayerRemoveReq {
 pub struct PlayerAddReq {
     pub username: String,
     pub password: String,
+    /// 新建隧道默认带宽限速（KiB/s），0 表示不限速
+    #[serde(default)]
+    pub default_bandwidth_limit: u32,
 }
 
 /// 更新玩家
@@ -95,6 +100,14 @@ pub struct PlayerWebAccessUpdateReq {
     pub web_access: u8,
 }
 
+/// 修改玩家新建隧道的默认带宽限速，不影响已有隧道
+#[derive(Serialize, Deserialize)]
+pub struct PlayerBandwidthLimitUpdateReq {
+    pub id: u32,
+    /// KiB/s，0 表示不限速
+    pub default_bandwidth_limit: u32,
+}
+
 /// 踢玩家下线
 #[derive(Serialize, Deserialize)]
 pub struct KickPlayerReq {
@@ -117,6 +130,7 @@ pub struct PlayerTunnelItem {
     pub tunnel_type: u32,
     pub role: String,
     pub available: bool,
+    pub bandwidth_limit: u32,
 }
 
 /// 玩家详情
@@ -133,6 +147,7 @@ pub struct PlayerDetailItem {
     pub online_time: i64,
     pub total_bytes_in: i64,
     pub total_bytes_out: i64,
+    pub default_bandwidth_limit: u32,
     pub tunnels: Vec<PlayerTunnelItem>,
     pub recent_logins: Vec<LoginHistoryItem>,
 }

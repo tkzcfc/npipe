@@ -1,7 +1,7 @@
 use super::list_query;
 use super::proto;
 use super::support::{
-    auth_context, bool_text, forbidden_response, player_name, player_online, record_operation,
+    auth_context, bandwidth_limit_text, bool_text, forbidden_response, player_name, player_online, record_operation,
     require_admin,
 };
 use crate::global::manager::GLOBAL_MANAGER;
@@ -183,6 +183,7 @@ pub(super) async fn player_list(
             online_time,
             total_bytes_in: data.total_bytes_in + bytes_in,
             total_bytes_out: data.total_bytes_out + bytes_out,
+            default_bandwidth_limit: data.default_bandwidth_limit,
         })
     }
 
@@ -246,7 +247,7 @@ pub(super) async fn add_player(
 
     return match GLOBAL_MANAGER
         .player_manager
-        .add_player(&req.username, &req.password)
+        .add_player(&req.username, &req.password, req.default_bandwidth_limit)
         .await
     {
         Ok((code, msg)) => {
@@ -264,7 +265,11 @@ pub(super) async fn add_player(
                     "player",
                     user_id,
                     &req.username,
-                    &format!("username: {}", req.username),
+                    &format!(
+                        "username: {}; default bandwidth limit: {}",
+                        req.username,
+                        bandwidth_limit_text(req.default_bandwidth_limit)
+                    ),
                 )
                 .await;
             }
@@ -514,6 +519,57 @@ pub(super) async fn update_player_web_access(
     }
 }
 
+pub(super) async fn update_player_bandwidth_limit(
+    identity: Option<Identity>,
+    body: String,
+) -> actix_web::Result<impl Responder> {
+    if let Err(result) = require_admin(identity).await? {
+        return Ok(result);
+    }
+
+    let req = serde_json::from_str::<proto::PlayerBandwidthLimitUpdateReq>(&body)?;
+    let old = User::find_by_id(req.id)
+        .one(GLOBAL_DB_POOL.get().unwrap())
+        .await
+        .map_err(|err| error::ErrorInternalServerError(format!("sql error:{}", err)))?
+        .map(|user| (user.username, user.default_bandwidth_limit));
+    match GLOBAL_MANAGER
+        .player_manager
+        .update_player_default_bandwidth_limit(req.id, req.default_bandwidth_limit)
+        .await
+    {
+        Ok(()) => {
+            let target_name = old
+                .as_ref()
+                .map(|(name, _)| name.clone())
+                .unwrap_or_default();
+            let old_text = old
+                .map(|(_, limit)| bandwidth_limit_text(limit))
+                .unwrap_or_else(|| "unknown".to_owned());
+            record_operation(
+                "update_player_bandwidth_limit",
+                "player",
+                req.id,
+                &target_name,
+                &format!(
+                    "default bandwidth limit: {} -> {}",
+                    old_text,
+                    bandwidth_limit_text(req.default_bandwidth_limit)
+                ),
+            )
+            .await;
+            Ok(HttpResponse::Ok().json(proto::GeneralResponse {
+                code: 0,
+                msg: "Success".into(),
+            }))
+        }
+        Err(err) => Ok(HttpResponse::Ok().json(proto::GeneralResponse {
+            code: -1,
+            msg: err.to_string(),
+        })),
+    }
+}
+
 async fn kick_player_session(player_id: u32) {
     if let Some(p) = GLOBAL_MANAGER.player_manager.get_player(player_id) {
         let mut player = p.write().await;
@@ -616,6 +672,7 @@ pub(super) async fn player_detail(
             tunnel_type: item.tunnel_type,
             role: role.to_owned(),
             available: item.enabled == 1 && sender_online && receiver_online,
+            bandwidth_limit: item.bandwidth_limit,
         });
     }
 
@@ -654,6 +711,7 @@ pub(super) async fn player_detail(
             online_time,
             total_bytes_in: user.total_bytes_in + bytes_in,
             total_bytes_out: user.total_bytes_out + bytes_out,
+            default_bandwidth_limit: user.default_bandwidth_limit,
             tunnels,
             recent_logins,
         }),

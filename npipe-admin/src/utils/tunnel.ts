@@ -21,6 +21,8 @@ export interface TunnelForm {
   enabled: boolean
   description: string
   custom_mapping: Record<string, string>
+  /** KiB/s，0 不限速；null 表示使用玩家默认（仅新增）；undefined 表示输入无效 */
+  bandwidth_limit: number | null | undefined
 }
 
 export function canManageTunnel(tunnel: Pick<Tunnel, 'sender' | 'receiver'>, auth: AuthSnapshot): boolean {
@@ -62,6 +64,7 @@ export function defaultTunnelForm(endpoints?: { sender: number; receiver: number
     enabled: true,
     description: '',
     custom_mapping: {},
+    bandwidth_limit: null,
   }
 }
 
@@ -80,6 +83,7 @@ export function formFromTunnel(tunnel: TunnelDetail): TunnelForm {
     enabled: tunnel.enabled,
     description: tunnel.description,
     custom_mapping: tunnel.custom_mapping || {},
+    bandwidth_limit: tunnel.bandwidth_limit ?? 0,
   }
 }
 
@@ -90,7 +94,7 @@ export function isProxyType(tunnelType: number): boolean {
 export function buildTunnelRequest(form: TunnelForm, auth: AuthSnapshot): TunnelMutateRequest {
   const { sender, receiver } = clampTunnelEndpoints(Number(form.sender) || 0, Number(form.receiver) || 0, auth)
   const proxy = isProxyType(form.tunnel_type)
-  return {
+  const req: TunnelMutateRequest = {
     id: form.id,
     source: form.source,
     endpoint: proxy ? '' : form.endpoint,
@@ -105,6 +109,9 @@ export function buildTunnelRequest(form: TunnelForm, auth: AuthSnapshot): Tunnel
     encryption_method: form.encryption_method,
     custom_mapping: form.custom_mapping || {},
   }
+  // 只有管理员能指定限速；其余情况由服务端决定（新增取玩家默认，修改保持原值）
+  if (auth.isAdmin && typeof form.bandwidth_limit === 'number') req.bandwidth_limit = form.bandwidth_limit
+  return req
 }
 
 export function tunnelDisplayName(tunnel: Pick<Tunnel, 'description' | 'source' | 'tunnel_type'>): string {
@@ -119,5 +126,6 @@ export function diagnoseMessageKey(item: Pick<TunnelDiagnoseItem, 'key' | 'level
 }
 
 export function snapshotForm(form: TunnelForm): string {
-  return JSON.stringify(form)
+  // undefined 会被 JSON.stringify 丢掉，与 null 区分开
+  return JSON.stringify({ ...form, bandwidth_limit: form.bandwidth_limit === undefined ? 'invalid' : form.bandwidth_limit })
 }

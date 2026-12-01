@@ -9,6 +9,7 @@ mod http;
 pub mod inlet;
 pub mod outlet;
 mod proxy_context;
+pub mod rate_limit;
 pub(crate) mod socks5;
 
 /// 代理消息枚举

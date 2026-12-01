@@ -4,6 +4,7 @@ use crate::net::{tcp_server, udp_server, udp_socket};
 use crate::proxy::common::{PeerClosed, SessionCommonInfo};
 use crate::proxy::http::HttpContext;
 use crate::proxy::proxy_context::{ProxyContext, ProxyContextData, UniversalProxy};
+use crate::proxy::rate_limit::RateLimiter;
 use crate::proxy::socks5::Socks5Context;
 use crate::proxy::{common, OutputFuncType, ProxyMessage};
 use anyhow::anyhow;
@@ -79,6 +80,8 @@ pub struct Inlet {
     on_output_callback: OutputFuncType,
     /// stop() 等待服务停止时使用的通知, 替代 yield_now() spin loop
     stopped_notify: Arc<Notify>,
+    /// 入口读取方向的限速器
+    rate_limiter: Arc<RateLimiter>,
 }
 
 pub struct InletDataEx {
@@ -101,7 +104,14 @@ impl Inlet {
             description,
             on_output_callback,
             stopped_notify: Arc::new(Notify::new()),
+            rate_limiter: RateLimiter::unlimited(),
         }
+    }
+
+    /// 设置共享限速器，需在 start() 之前调用；之后可通过限速器本身修改速率。
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<RateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     pub async fn start(
@@ -124,6 +134,7 @@ impl Inlet {
         let session_info_map = self.session_info_map.clone();
         let inlet_proxy_type_cloned = inlet_proxy_type.clone();
         let data_ex = Arc::new(data_ex);
+        let rate_limiter = self.rate_limiter.clone();
 
         let create_session_delegate_func = Box::new(move || -> Box<dyn SessionDelegate> {
             Box::new(InletSession::new(
@@ -134,6 +145,7 @@ impl Inlet {
                 encryption_method.clone(),
                 output_tx.clone(),
                 data_ex.clone(),
+                rate_limiter.clone(),
             ))
         });
 
@@ -310,6 +322,7 @@ impl InletSession {
         encryption_method: String,
         output: Sender<ProxyMessage>,
         data_ex: Arc<InletDataEx>,
+        rate_limiter: Arc<RateLimiter>,
     ) -> Self {
         let proxy_ctx: Arc<Mutex<dyn ProxyContext + Send + Sync>> = match inlet_proxy_type {
             InletProxyType::SOCKS5 => Arc::new(Mutex::new(Socks5Context::new())),
@@ -324,7 +337,8 @@ impl InletSession {
                 inlet_proxy_type,
                 output_addr,
                 output,
-                SessionCommonInfo::from_method_name(true, is_compressed, encryption_method),
+                SessionCommonInfo::from_method_name(true, is_compressed, encryption_method)
+                    .with_rate_limiter(rate_limiter),
                 data_ex,
             )),
             proxy_message_recv_task_cancel_token: None,
@@ -422,6 +436,16 @@ impl SessionDelegate for InletSession {
     }
 
     async fn on_recv_frame(&mut self, frame: Bytes) -> anyhow::Result<()> {
+        // 在拿会话锁之前限速，等待期间出口发回的数据和断开消息照常处理。
+        if self
+            .proxy_ctx_data
+            .common_data
+            .throttle(frame.len())
+            .await
+            .is_err()
+        {
+            return Ok(());
+        }
         let result = self
             .proxy_ctx
             .lock()
@@ -531,6 +555,7 @@ mod tests {
             "None".into(),
             output_tx,
             Arc::new(test_data()),
+            RateLimiter::unlimited(),
         );
 
         let deadline = session.read_deadline().unwrap();
@@ -557,6 +582,7 @@ mod tests {
             "None".into(),
             output_tx,
             Arc::new(test_data()),
+            RateLimiter::unlimited(),
         );
         let (writer, mut writer_rx) = mpsc::unbounded_channel();
         session.write_to_peer_tx = Some(writer);
@@ -594,6 +620,7 @@ mod tests {
             "None".into(),
             output_tx,
             Arc::new(test_data()),
+            RateLimiter::unlimited(),
         );
         let (writer, mut writer_rx) = mpsc::unbounded_channel();
         let addr = "127.0.0.1:1".parse().unwrap();
@@ -664,6 +691,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rate_limited_reader_does_not_block_outlet_data_and_disconnect_cancels_it() {
+        let (output_tx, mut output_rx) = mpsc::channel(16);
+        let session_info_map: SessionInfoMap = Arc::new(DashMap::new());
+        // 1 KiB/s：第二帧需要等待约 10 秒。
+        let mut session = InletSession::new(
+            InletProxyType::TCP,
+            String::new(),
+            session_info_map.clone(),
+            false,
+            "None".into(),
+            output_tx,
+            Arc::new(test_data()),
+            RateLimiter::new(1024),
+        );
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        let addr = "127.0.0.1:1".parse().unwrap();
+        session.on_session_start(9, &addr, writer).await.unwrap();
+        assert!(matches!(
+            output_rx.recv().await,
+            Some(ProxyMessage::I2oConnect(9, ..))
+        ));
+        Inlet::input_internal(
+            ProxyMessage::O2iConnect(9, true, String::new()),
+            &session_info_map,
+        )
+        .unwrap();
+        while !session.is_ready_for_read().await {
+            tokio::task::yield_now().await;
+        }
+
+        session
+            .on_recv_frame(Bytes::from(vec![0; 100]))
+            .await
+            .unwrap();
+        assert!(matches!(
+            output_rx.recv().await,
+            Some(ProxyMessage::I2oSendData(9, _))
+        ));
+        let blocked = tokio::spawn(async move {
+            let result = session.on_recv_frame(Bytes::from(vec![0; 10 * 1024])).await;
+            (session, result)
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished());
+
+        // 上行在限速等待，下行数据仍然及时写给用户。
+        Inlet::input_internal(
+            ProxyMessage::O2iRecvData(9, Bytes::from_static(b"down")),
+            &session_info_map,
+        )
+        .unwrap();
+        match tokio::time::timeout(Duration::from_secs(1), writer_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(WriterMessage::SendAndThen(data, _)) => assert_eq!(&data[..], b"down"),
+            _ => panic!("expected downstream data while upstream is throttled"),
+        }
+
+        Inlet::input_internal(ProxyMessage::O2iDisconnect(9), &session_info_map).unwrap();
+        let (_session, result) = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .expect("disconnect must cancel the rate limit wait")
+            .unwrap();
+        result.unwrap();
+        assert!(output_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
     async fn handshake_timeout_closes_incomplete_proxy_session() {
         let (output_tx, _output_rx) = mpsc::channel(1);
         let mut session = InletSession::new(
@@ -674,6 +770,7 @@ mod tests {
             "None".into(),
             output_tx,
             Arc::new(test_data()),
+            RateLimiter::unlimited(),
         );
         let (writer, mut writer_rx) = mpsc::unbounded_channel();
         session.write_to_peer_tx = Some(writer);

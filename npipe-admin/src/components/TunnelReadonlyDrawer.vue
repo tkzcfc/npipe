@@ -11,6 +11,7 @@ import Drawer from '@/components/ui/Drawer.vue'
 import Button from '@/components/ui/Button.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import CopyableText from '@/components/CopyableText.vue'
+import { formatBandwidthLimit } from '@/utils/bandwidth'
 
 const emit = defineEmits<{
   edit: [tunnel: Tunnel]
@@ -118,6 +119,10 @@ defineExpose({ show })
             <dt class="text-xs uppercase tracking-wide text-faint">{{ t('tunnel.table.compression') }}</dt>
             <dd class="mt-1">{{ tunnel.is_compressed ? t('common.yes') : t('common.no') }}</dd>
           </div>
+        </div>
+        <div v-if="tunnel.bandwidth_limit !== undefined">
+          <dt class="text-xs uppercase tracking-wide text-faint">{{ t('bandwidth.tunnelLimit') }}</dt>
+          <dd class="mt-1">{{ tunnel.bandwidth_limit ? formatBandwidthLimit(tunnel.bandwidth_limit) : t('bandwidth.unlimited') }}</dd>
         </div>
         <div>
           <dt class="text-xs uppercase tracking-wide text-faint">{{ t('common.name') }}</dt>

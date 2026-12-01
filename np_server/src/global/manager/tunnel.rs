@@ -54,6 +54,7 @@ impl TunnelManager {
             is_compressed: Set(tunnel.is_compressed),
             custom_mapping: Set(tunnel.custom_mapping.to_owned()),
             encryption_method: Set(tunnel.encryption_method.to_owned()),
+            bandwidth_limit: Set(tunnel.bandwidth_limit),
         };
 
         let new_tunnel = new_tunnel.insert(GLOBAL_DB_POOL.get().unwrap()).await?;
@@ -142,6 +143,7 @@ impl TunnelManager {
             db_tunnel.is_compressed = Set(tunnel.is_compressed.to_owned());
             db_tunnel.custom_mapping = Set(tunnel.custom_mapping.to_owned());
             db_tunnel.encryption_method = Set(tunnel.encryption_method.to_owned());
+            db_tunnel.bandwidth_limit = Set(tunnel.bandwidth_limit);
             db_tunnel.update(GLOBAL_DB_POOL.get().unwrap()).await?;
 
             {
@@ -152,9 +154,12 @@ impl TunnelManager {
                     .ok_or_else(|| anyhow!("Unable to find tunnel_id: {}", tunnel.id))?;
                 *current = tunnel.clone();
             }
-            // 配置已变化，旧的监听状态作废，等待新的上报
-            GLOBAL_MANAGER.proxy_manager.clear_inlet_status(tunnel.id);
-            Self::clear_forward_sessions(&old_tunnel).await;
+            // 只改限速时两端原地更新速率，不中断现有连接
+            if !differs_only_in_bandwidth_limit(&old_tunnel, &tunnel) {
+                // 配置已变化，旧的监听状态作废，等待新的上报
+                GLOBAL_MANAGER.proxy_manager.clear_inlet_status(tunnel.id);
+                Self::clear_forward_sessions(&old_tunnel).await;
+            }
             GLOBAL_MANAGER.proxy_manager.sync_tunnels().await;
 
             if old_sender != tunnel.sender {
@@ -438,8 +443,16 @@ impl From<&tunnel::Model> for class_def::Tunnel {
             is_compressed: tunnel.is_compressed == 1,
             encryption_method: tunnel.encryption_method.clone(),
             custom_mapping,
+            bandwidth_limit: tunnel.bandwidth_limit,
         }
     }
+}
+
+/// 两份配置除限速外完全相同（限速变化可以原地生效，不需要重建入口出口）
+pub fn differs_only_in_bandwidth_limit(old: &tunnel::Model, new: &tunnel::Model) -> bool {
+    let mut old = old.clone();
+    old.bandwidth_limit = new.bandwidth_limit;
+    old == *new
 }
 
 /// 1 = UDP；TCP / SOCKS5 / HTTP 都监听 TCP
@@ -476,4 +489,34 @@ pub fn probe_bind(addr: &str, is_udp: bool) -> anyhow::Result<()> {
             err
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bandwidth_limit_alone_does_not_count_as_a_runtime_change() {
+        let old = tunnel::Model {
+            id: 7,
+            source: "0.0.0.0:8080".into(),
+            endpoint: "127.0.0.1:80".into(),
+            enabled: 1,
+            sender: 2,
+            receiver: 0,
+            description: String::new(),
+            tunnel_type: 0,
+            password: String::new(),
+            username: String::new(),
+            is_compressed: 0,
+            custom_mapping: String::new(),
+            encryption_method: "None".into(),
+            bandwidth_limit: 0,
+        };
+        let mut new = old.clone();
+        new.bandwidth_limit = 1024;
+        assert!(differs_only_in_bandwidth_limit(&old, &new));
+        new.endpoint = "127.0.0.1:81".into();
+        assert!(!differs_only_in_bandwidth_limit(&old, &new));
+    }
 }
