@@ -152,8 +152,9 @@ class TrackingEchoHandler(socketserver.BaseRequestHandler):
 class SequencedStream:
     """Sends consecutive big-endian u32 counters and verifies the echoed bytes."""
 
-    def __init__(self, port: int, base: int):
+    def __init__(self, port: int, base: int, pace: float = 0.005):
         self.base = base
+        self.pace = pace
         self.sock = socket.create_connection(("127.0.0.1", port), timeout=10)
         self.sock.settimeout(None)
         self.received_bytes = 0
@@ -172,7 +173,8 @@ class SequencedStream:
                 chunk = struct.pack(f">{WORDS_PER_CHUNK}I", *range(counter, counter + WORDS_PER_CHUNK))
                 self.sock.sendall(chunk)
                 counter += WORDS_PER_CHUNK
-                time.sleep(0.005)
+                if self.pace:
+                    time.sleep(self.pace)
         except OSError:
             pass
 
@@ -242,10 +244,11 @@ def _carrier(relay: Relay, sample_secs: float = 1.0) -> RelayConnection:
 SERVER_TERMINATION_LOG = "terminate proxy session"
 
 
-def _run_round(side: str, relay: Relay, inlet_port: int, round_index: int, server_log: Path) -> None:
+def _run_round(side: str, relay: Relay, inlet_port: int, round_index: int, server_log: Path,
+               bulk: bool = False) -> None:
     terminations_before = _read_text(server_log).count(SERVER_TERMINATION_LOG)
     base = round_index << 24  # 每轮的计数起点不同，用来在目标端认出这条连接
-    stream = SequencedStream(inlet_port, base)
+    stream = SequencedStream(inlet_port, base, pace=0 if bulk else 0.005)
     try:
         stream.wait_received(256 * 1024, timeout=10)
         carrier = _carrier(relay)
@@ -359,7 +362,7 @@ def run_test(args: argparse.Namespace) -> None:
             for _ in range(args.rounds):
                 for side in args.sides:
                     round_index += 1
-                    _run_round(side, relays[side], inlet_port, round_index, server_log)
+                    _run_round(side, relays[side], inlet_port, round_index, server_log, args.bulk)
                     if any(client.poll() is not None for client in clients):
                         raise RuntimeError("a client exited unexpectedly")
         except Exception:
@@ -368,7 +371,7 @@ def run_test(args: argparse.Namespace) -> None:
 
         terminated = _read_text(server_log).count(SERVER_TERMINATION_LOG)
         print("forward path fault test passed")
-        print(f"  transport={args.transport}, rounds={round_index}, "
+        print(f"  transport={args.transport}, bulk={args.bulk}, rounds={round_index}, "
               f"server-terminated sessions={terminated}")
 
 
@@ -384,6 +387,8 @@ def main() -> int:
     parser.add_argument("--rounds", type=int, default=3, help="Cuts per side.")
     parser.add_argument("--sides", nargs="+", choices=["inlet", "outlet"],
                         default=["inlet", "outlet"], help="Which client's forward path to cut.")
+    parser.add_argument("--bulk", action="store_true",
+                        help="Send without pacing so the inlet's flow-control window is full at the cut.")
     parser.add_argument("--password", default="faultpass1")
     parser.add_argument("--startup-timeout", type=float, default=20)
     parser.add_argument("--keep-temp", action="store_true", help="Keep temporary logs and database.")

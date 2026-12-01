@@ -18,6 +18,18 @@ pub type InputSenderType = UnboundedSender<WriterMessage>;
 /// - 发送端在 encode_data_and_limiting 时消耗 permits
 /// - 接收端写入完成后通过 release_read_permit 归还 permits
 /// - 当积压超过 max_bytes 时，发送侧会自动阻塞，避免内存无限增长
+/// 对端会话已关闭，数据不会再被接收。调用方应丢弃这段数据，等待会话自己关闭。
+#[derive(Debug)]
+pub struct PeerClosed;
+
+impl std::fmt::Display for PeerClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("peer session closed")
+    }
+}
+
+impl std::error::Error for PeerClosed {}
+
 #[derive(Clone)]
 pub struct FlowController {
     read_semaphore: Arc<Semaphore>,
@@ -32,18 +44,26 @@ impl FlowController {
         }
     }
 
-    // 申请读取许可（阻塞直到有足够空间）
-    async fn acquire_read_permit(&self, size: usize) {
+    // 申请读取许可（阻塞直到有足够空间）。对端关闭后返回 PeerClosed。
+    async fn acquire_read_permit(&self, size: usize) -> Result<(), PeerClosed> {
         let permits = self.permit_count(size);
-        if permits == 0 {
-            return;
+        if self.read_semaphore.is_closed() {
+            return Err(PeerClosed);
         }
-        // unwrap: 只在 Semaphore 关闭时 panic，而我们的 Semaphore 不会被关闭
+        if permits == 0 {
+            return Ok(());
+        }
         self.read_semaphore
             .acquire_many(permits)
             .await
-            .unwrap()
+            .map_err(|_| PeerClosed)?
             .forget();
+        Ok(())
+    }
+
+    /// 对端已断开，不会再归还许可：唤醒正在等待的发送方，之后的申请立即失败。
+    pub fn close(&self) {
+        self.read_semaphore.close();
     }
 
     // 写入成功后释放读取许可。释放数量与申请时相同，避免超大包把 permit 撑过上限。
@@ -106,7 +126,7 @@ impl SessionCommonInfo {
     pub async fn encode_data_and_limiting(&self, data: Bytes) -> anyhow::Result<Bytes> {
         // 快速路径：无压缩无加密 → 零拷贝，直接返回
         if self.encryption_method.is_none() && !self.is_compressed {
-            self.flow_controller.acquire_read_permit(data.len()).await;
+            self.flow_controller.acquire_read_permit(data.len()).await?;
             return Ok(data);
         }
 
@@ -135,7 +155,7 @@ impl SessionCommonInfo {
 
         self.flow_controller
             .acquire_read_permit(encoded.len())
-            .await;
+            .await?;
 
         Ok(Bytes::from(encoded))
     }

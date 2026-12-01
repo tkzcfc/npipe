@@ -1,7 +1,7 @@
 use crate::net::session_delegate::SessionDelegate;
 use crate::net::WriterMessage;
 use crate::net::{tcp_server, udp_server, udp_socket};
-use crate::proxy::common::SessionCommonInfo;
+use crate::proxy::common::{PeerClosed, SessionCommonInfo};
 use crate::proxy::http::HttpContext;
 use crate::proxy::proxy_context::{ProxyContext, ProxyContextData, UniversalProxy};
 use crate::proxy::socks5::Socks5Context;
@@ -256,6 +256,10 @@ impl Inlet {
             ProxyMessage::O2iDisconnect(session_id) => {
                 trace!("O2iDisconnect: session_id:{session_id}");
                 if let Some(session) = session_info_map.get(session_id) {
+                    // 读端可能持有 proxy_ctx 锁等待流控许可，而出口已不会再归还许可。
+                    // 关闭流控让它放弃等待并释放锁，断开消息才能排在已收到的数据之后处理；
+                    // 直接关闭 writer 会丢掉队列里尚未写给用户的数据。
+                    session.common_info.flow_controller.close();
                     session.proxy_message_tx.send(message)?;
                 }
             }
@@ -418,11 +422,17 @@ impl SessionDelegate for InletSession {
     }
 
     async fn on_recv_frame(&mut self, frame: Bytes) -> anyhow::Result<()> {
-        self.proxy_ctx
+        let result = self
+            .proxy_ctx
             .lock()
             .await
             .on_recv_peer_data(self.proxy_ctx_data.clone(), frame)
-            .await
+            .await;
+        match result {
+            // 出口已断开：丢弃数据但不结束读循环，让断开消息把已收到的数据写完再关闭连接。
+            Err(err) if err.is::<PeerClosed>() => Ok(()),
+            result => result,
+        }
     }
 
     async fn is_ready_for_read(&self) -> bool {
@@ -464,6 +474,7 @@ mod tests {
     use super::*;
     use std::future::Future;
     use std::pin::Pin;
+    use std::time::Duration;
 
     fn output_callback() -> OutputFuncType {
         Arc::new(|_| Box::pin(async {}) as Pin<Box<dyn Future<Output = ()> + Send>>)
@@ -569,6 +580,87 @@ mod tests {
         let buffered = timeout_task.await.unwrap();
         assert_eq!(&buffered[..], b"established-data");
         assert!(writer_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn outlet_disconnect_reaches_a_reader_blocked_on_flow_control() {
+        let (output_tx, mut output_rx) = mpsc::channel(16);
+        let session_info_map: SessionInfoMap = Arc::new(DashMap::new());
+        let mut session = InletSession::new(
+            InletProxyType::TCP,
+            String::new(),
+            session_info_map.clone(),
+            false,
+            "None".into(),
+            output_tx,
+            Arc::new(test_data()),
+        );
+        let (writer, mut writer_rx) = mpsc::unbounded_channel();
+        let addr = "127.0.0.1:1".parse().unwrap();
+        session.on_session_start(7, &addr, writer).await.unwrap();
+        assert!(matches!(
+            output_rx.recv().await,
+            Some(ProxyMessage::I2oConnect(7, ..))
+        ));
+        Inlet::input_internal(
+            ProxyMessage::O2iConnect(7, true, String::new()),
+            &session_info_map,
+        )
+        .unwrap();
+        while !session.is_ready_for_read().await {
+            tokio::task::yield_now().await;
+        }
+
+        // 填满 4MB 窗口，出口不再归还许可，下一帧会持锁等待。
+        session
+            .on_recv_frame(Bytes::from(vec![0; 4 * 1024 * 1024]))
+            .await
+            .unwrap();
+        let blocked = tokio::spawn(async move {
+            let result = session.on_recv_frame(Bytes::from_static(b"stuck")).await;
+            (session, result)
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished());
+
+        // 出口发回最后一段数据后断开：数据必须先写给用户，再关闭连接。
+        Inlet::input_internal(
+            ProxyMessage::O2iRecvData(7, Bytes::from_static(b"tail")),
+            &session_info_map,
+        )
+        .unwrap();
+        Inlet::input_internal(ProxyMessage::O2iDisconnect(7), &session_info_map).unwrap();
+
+        let (mut session, result) = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .expect("reader stayed blocked after the outlet disconnected")
+            .unwrap();
+        result.unwrap();
+        let timeout = Duration::from_secs(1);
+        match tokio::time::timeout(timeout, writer_rx.recv())
+            .await
+            .unwrap()
+        {
+            Some(WriterMessage::SendAndThen(data, _)) => assert_eq!(&data[..], b"tail"),
+            _ => panic!("expected the tail data before close"),
+        }
+        assert!(matches!(
+            tokio::time::timeout(timeout, writer_rx.recv())
+                .await
+                .unwrap(),
+            Some(WriterMessage::Close)
+        ));
+
+        // 之后的用户数据直接丢弃，不再发往出口。
+        session
+            .on_recv_frame(Bytes::from_static(b"late"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            output_rx.try_recv(),
+            Ok(ProxyMessage::I2oSendData(7, _))
+        ));
+        assert!(output_rx.try_recv().is_err());
     }
 
     #[tokio::test]

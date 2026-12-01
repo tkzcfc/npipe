@@ -42,6 +42,7 @@ from transport_smoke import (
 
 CLOSE_DEADLINE_SECS = 5.0
 SESSIONS_PER_ROUND = 3
+STALL_FLAG = 1 << 31  # 首个 u32 带这个标记时，目标端读完标记后不再读取
 
 
 class MarkedEchoHandler(socketserver.BaseRequestHandler):
@@ -52,6 +53,11 @@ class MarkedEchoHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         first = b""
         try:
+            first = self.request.recv(4, socket.MSG_WAITALL)
+            if len(first) == 4 and struct.unpack(">I", first)[0] & STALL_FLAG:
+                time.sleep(CLOSE_DEADLINE_SECS * 4)  # 不读数据，让入口端流控窗口填满
+                return
+            self.request.sendall(first)
             while data := self.request.recv(65536):
                 if len(first) < 4:
                     first += data[: 4 - len(first)]
@@ -75,6 +81,26 @@ def _open_idle(port: int, marker: int) -> socket.socket:
         received += chunk
     if received != payload:
         raise RuntimeError(f"session {marker} echo mismatch")
+    return sock
+
+
+def _open_stalled(port: int, marker: int) -> socket.socket:
+    """Open a session whose target stops reading, and push data until the inlet stops accepting it.
+
+    The inlet's reader is then blocked on flow control (the outlet never acknowledges more data),
+    which is the state a disconnect from the outlet side must still get through.
+    """
+    sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+    sock.sendall(struct.pack(">I", marker | STALL_FLAG))
+    sock.settimeout(1.0)
+    chunk, sent = b"\0" * 65536, 0
+    try:
+        while sent < 256 * 1024 * 1024:
+            sent += sock.send(chunk)
+    except socket.timeout:
+        pass
+    if sent < 4 * 1024 * 1024:
+        raise RuntimeError(f"stalled session {marker} accepted only {sent} bytes")
     return sock
 
 
@@ -103,6 +129,8 @@ def _run_round(kicked: str, api: AdminAPI, players: Dict[str, dict], inlet_port:
                client_logs: Dict[str, Path], round_index: int, startup_timeout: float) -> None:
     markers = [round_index * 100 + i for i in range(SESSIONS_PER_ROUND)]
     sockets = [_open_idle(inlet_port, marker) for marker in markers]
+    if kicked == "outlet":
+        sockets.append(_open_stalled(inlet_port, round_index * 100 + 50))
     try:
         logins_before = _read_text(client_logs[kicked]).count("login successful")
         kicked_at = time.monotonic()
@@ -124,13 +152,14 @@ def _run_round(kicked: str, api: AdminAPI, players: Dict[str, dict], inlet_port:
             closed_side = "target"
         else:
             # 出口端离线：入口端的用户连接只能靠服务端通知关闭。
+            # 最后一条会话的目标不读数据，入口端读取在等流控许可，断开也必须送达。
             open_count = sum(not _user_side_closed(sock, deadline) for sock in sockets)
             if open_count:
                 raise RuntimeError(f"outlet kicked: {open_count} user connections still open "
                                    f"{CLOSE_DEADLINE_SECS}s later")
             slowest = time.monotonic() - kicked_at
             closed_side = "user"
-        print(f"  round {round_index}: kicked {kicked}; {SESSIONS_PER_ROUND} {closed_side}-side "
+        print(f"  round {round_index}: kicked {kicked}; {len(sockets)} {closed_side}-side "
               f"connections closed within {slowest:.2f}s")
     finally:
         for sock in sockets:
