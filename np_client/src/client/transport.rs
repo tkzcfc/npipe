@@ -355,6 +355,7 @@ where
         }
 
         let _guard = self.forward_path_create_lock.lock().await;
+        let initial_path_count = self.forward_paths.len();
         while !*self.shutdown_tx.borrow() && self.forward_paths.len() < min {
             match self.open_forward_path(token.clone()).await {
                 Ok(_) => {}
@@ -364,10 +365,10 @@ where
                 }
             }
         }
-        info!(
-            "warm-up complete: {} forward paths ready",
-            self.forward_paths.len()
-        );
+        let path_count = self.forward_paths.len();
+        if path_count != initial_path_count {
+            info!("warm-up complete: {} forward paths ready", path_count);
+        }
     }
 
     /// 移除指定转发路径（路径关闭或出错时调用）。
